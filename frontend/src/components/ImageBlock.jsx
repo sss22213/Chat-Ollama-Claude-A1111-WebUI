@@ -44,6 +44,8 @@ export default function ImageBlock({ img, no }) {
         <img
           src={img.url}
           alt={p.prompt || "generated"}
+          loading="lazy"
+          decoding="async"
           onClick={() => setZoom(true)}
           className="block max-h-[28rem] w-full cursor-zoom-in object-contain"
         />

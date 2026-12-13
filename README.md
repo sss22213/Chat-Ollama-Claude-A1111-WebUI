@@ -33,7 +33,9 @@ conversation. You can also switch the AI engine between **Ollama**, your logged-
   context in the usage meter. Its API key is entered in **Settings → Service sources**; it is
   stored only in the backend's settings file and never sent back to the browser.
 - 💬 **Multi-conversation chat** — streaming replies, Markdown / code highlighting,
-  collapsible reasoning (thinking) blocks.
+  collapsible reasoning (thinking) blocks. Conversations load right away without waiting for
+  Ollama or Forge; a long conversation first shows its latest 40 messages, with a button to
+  show earlier ones.
 - 🎨 **Autonomous image generation** — the model calls `generate_image` (txt2img) →
   A1111 renders → the image is embedded inline (zoom / download / view parameters), right
   under the text that was written before it, so a reply with several images reads
@@ -491,6 +493,13 @@ npm run dev
 The top-bar selector switches the **AI engine**:
 
 - **Ollama** — local models with native function-calling for image generation (default).
+  **Reasoning effort** in ⚙️ Settings works for every Ollama model whose chat template has effort
+  levels, not only gpt-oss: the app reads the template (`/api/show`, the model is not loaded) and
+  offers the levels that both the template and Ollama's `think` accept — for example gpt-oss
+  `low / medium / high`, Qwen3.8 `low / medium / xhigh`, Qwen4 `low / high`. A level Ollama does
+  not take as a string (Qwen3.8's default `xhigh`) is sent as `think: true`, so the template uses
+  its own default; a setting the selected model lacks is replaced by its nearest level instead of
+  a value the template would reject. Models without levels keep the thinking on / off switch.
 - **Claude CLI** — uses your **already-logged-in `claude` (Claude Code)**. The CLI is launched
   with `--tools ""` (all built-in tools disabled, so Claude never touches the backend
   filesystem) and with the app's MCP gateway attached for this conversation only
@@ -1147,7 +1156,7 @@ that paragraph; older messages without `at` show their images at the end as befo
 | `backend/chat.py` | agentic tool loop (no round cap; stuck detection; "draw the scene you just wrote" and "you said it was done but called no tool" reminders; numbered conversation images for tools that pick images); Claude / Codex runs with the MCP gateway attached, merging the CLI stream with the gateway's UI events |
 | `backend/tools.py` | tool schemas: `generate_image` / `edit_image` / `read_png_info` / `web_search` / `fetch_url`; model-written tags are de-duplicated (no count or length cap) |
 | `backend/chat_runs.py` | Chat replies as background jobs: one per conversation, builds and saves the reply from its events, lets pages attach (current content, then live events), stop, time limit |
-| `backend/ollama_client.py` | Ollama engine (chat stream, models, capabilities, context length, thinking switch with automatic no-thinking retry + user notices, unload / reload a model with the chat's `num_ctx`) |
+| `backend/ollama_client.py` | Ollama engine (chat stream, models, capabilities, context length, per-model reasoning effort levels read from the chat template, thinking switch with automatic no-thinking retry + user notices, unload / reload a model with the chat's `num_ctx`) |
 | `backend/claude_client.py` | Claude CLI engine (subprocess `claude -p` stream-json; tools via native MCP: `--mcp-config` with the gateway session) |
 | `backend/codex_client.py` | OpenAI Codex CLI engine (subprocess `codex exec --json`; chat + vision via `-i`; tools via native MCP, built-in tools off) |
 | `backend/comics_store.py` | Comic projects + storyboard versions persisted in SQLite (`DATA_DIR/comics.db`) for the Comic Studio library |

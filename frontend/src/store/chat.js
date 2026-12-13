@@ -96,7 +96,7 @@ export function normEffort(e) {
   const v = typeof e === "string" && e ? e : "medium";
   return { ...EFFORT_DEFAULT, claude_cli: v, codex: v, ollama: v };
 }
-// 引擎 → effort 的鍵（codex/claude_cli/strata 用引擎名；ollama 共用一個，僅 gpt-oss 會用到）
+// 引擎 → effort 的鍵（codex/claude_cli/strata 用引擎名；ollama 共用一個，能選哪些依模型 template）
 export const effortKeyFor = (engine) => (engine === "ollama" ? "ollama" : engine);
 
 // 把一張圖的參數整理成 A1111 風格 geninfo 文字（info 缺時的後備）
@@ -317,7 +317,11 @@ export const useChat = create(
       },
 
       // ---- 初始化：抓資源 ----
+      // 對話（側欄與目前的對話）不必等 Ollama / Forge：一開始就載入；其他資源同時去抓，各自回來就各自套用，
+      // 慢的那個（Ollama 正在載模型、Forge 正在生圖）只會讓它自己的下拉晚一點出現，不會卡住整個畫面。
       async loadResources() {
+        const conversationsDone = get().loadConversations();
+
         // 先套用後端保存的 UI 設定（跨裝置同步）；localStorage 仍當首屏快取
         let serverSettings = null;
         try {
@@ -342,68 +346,54 @@ export const useChat = create(
           }));
         }
 
-        const engines = await fetchEngines().catch(() => ({
-          ollama: true,
-          claude_cli: false,
-          codex: false,
-          strata: false,
-        }));
-        // 持久化的引擎若已不可用（例如 claude/codex 未掛載、Strata 沒開）→ 退回 ollama
-        let engine = get().settings.engine || "ollama";
-        if (engine !== "ollama" && !engines[engine]) engine = "ollama";
-        if (engine !== get().settings.engine) {
-          set((st) => ({ settings: { ...st.settings, engine } }));
-        }
-
-        const [models, sdModels, forgeModules, samplers, defaults, health, skills] =
-          await Promise.all([
-            fetchModels(engine).catch(() => []),
-            fetchSdModels().catch(() => []),
-            fetchForgeModules().catch(() => []),
-            fetchSamplers().catch(() => []),
-            fetchDefaults().catch(() => null),
-            fetchHealth(),
-            fetchSkills(),
-          ]);
-
-        // 啟用中的技能若已不在清單（被移除）→ 剔除；「自動」與其餘選擇保留（含舊版字串轉陣列）
-        {
-          const next = _normalizedSkills(get().settings, skills);
-          if (next) {
-            set((st) => {
-              const { skill: _legacy, ...rest } = st.settings;
-              return { settings: { ...rest, skills: next } };
-            });
-          }
-        }
-
-        set({
-          models,
-          sdModels,
-          forgeModules,
-          samplers,
-          health,
-          engines,
-          skills,
-          features: { promptHistory: !!defaults?.prompt_history },
-        });
-
-        // 首次（或目前模型已不在清單中）：挑一個支援工具的模型當預設
-        const s = get().settings;
-        const valid = models.some((m) => m.name === s.chatModel);
-        if ((!s.chatModel || !valid) && models.length) {
-          const pref =
-            models.find((m) => m.supports_tools)?.name || models[0].name;
-          set({ settings: { ...get().settings, chatModel: pref } });
-        }
-
         // 後端尚無設定 → 用本機現有設定種子化（不含 engine/chatModel）
         if (!hadServerSettings) {
           saveUiSettings(_syncableSettings(get().settings)).catch(() => {});
         }
 
-        // 對話改由後端載入（跨裝置、長期保存）
-        await get().loadConversations();
+        // 模型清單：回來時引擎已經換了（使用者切了引擎、或下面退回 ollama）就丟掉，不蓋掉新引擎的清單
+        const loadModels = async (engine) => {
+          const models = await fetchModels(engine).catch(() => []);
+          if ((get().settings.engine || "ollama") !== engine) return;
+          set({ models });
+          // 首次（或目前模型已不在清單中）：挑一個支援工具的模型當預設
+          const s = get().settings;
+          if ((!s.chatModel || !models.some((m) => m.name === s.chatModel)) && models.length) {
+            const pref = models.find((m) => m.supports_tools)?.name || models[0].name;
+            set({ settings: { ...get().settings, chatModel: pref } });
+          }
+        };
+        // 先用記住的引擎抓；引擎檢查回來發現它不能用（claude/codex 未掛載、Strata 沒開）→ 退回 ollama 再抓
+        const savedEngine = get().settings.engine || "ollama";
+        const jobs = [
+          loadModels(savedEngine),
+          fetchEngines().then((engines) => {
+            set({ engines });
+            const engine = get().settings.engine || "ollama";
+            if (engine !== "ollama" && !engines[engine]) {
+              set((st) => ({ settings: { ...st.settings, engine: "ollama" } }));
+              return loadModels("ollama");
+            }
+          }),
+          fetchSdModels().catch(() => []).then((sdModels) => set({ sdModels })),
+          fetchForgeModules().catch(() => []).then((forgeModules) => set({ forgeModules })),
+          fetchSamplers().catch(() => []).then((samplers) => set({ samplers })),
+          fetchDefaults()
+            .catch(() => null)
+            .then((defaults) => set({ features: { promptHistory: !!defaults?.prompt_history } })),
+          fetchHealth().then((health) => set({ health })),
+          fetchSkills().then((skills) => {
+            // 啟用中的技能若已不在清單（被移除）→ 剔除；「自動」與其餘選擇保留（含舊版字串轉陣列）
+            const next = _normalizedSkills(get().settings, skills);
+            set((st) => {
+              if (!next) return { skills };
+              const { skill: _legacy, ...rest } = st.settings;
+              return { skills, settings: { ...rest, skills: next } };
+            });
+          }),
+        ];
+        // 一個失敗不影響其他的（各自已有後備值）
+        await Promise.allSettled([...jobs, conversationsDone]);
       },
 
       // 重抓技能清單（新增/編輯/刪除後刷新）；啟用中技能若被刪則剔除
@@ -1110,7 +1100,7 @@ export const useChat = create(
         // （例如設定殘留 gpt-6-sol 才有的 ultra、卻換到 gpt-6-luna → 退回 medium，避免 CLI 報錯；
         // claude-haiku-4-5 宣告空清單＝不支援，後端不會送 --effort）
         let effort = normEffort(settings.effort)[effortKeyFor(settings.engine)];
-        if (["codex", "claude_cli", "strata"].includes(settings.engine)) {
+        if (["codex", "claude_cli", "strata", "ollama"].includes(settings.engine)) {
           const supported = get().models.find((m) => m.name === model)?.efforts;
           if (supported?.length && !supported.includes(effort)) {
             effort = supported.includes("medium") ? "medium" : supported[0];

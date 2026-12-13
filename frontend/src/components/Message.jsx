@@ -1,4 +1,4 @@
-import { Fragment, useState } from "react";
+import { Fragment, memo, useState } from "react";
 import Markdown, { defaultUrlTransform } from "react-markdown";
 
 // A1111 的相對圖片網址（./sd_extra_networks/thumb?filename=…）在本 app 指不到東西；
@@ -33,7 +33,12 @@ import { markdownComponents } from "./CodeBlock";
 import { useT } from "../i18n";
 import { stripEchoedNote } from "../store/chat";
 
-export default function Message({ msg, imageNo }) {
+// 長對話時，串流每個 token 都會讓 ChatView 重畫；沒變的訊息不必重新解析 Markdown（很耗時）。
+// msg 只有被改到的那則會換成新物件（_patchMessageIn）；imageNo 每次重算是新陣列，比內容就好。
+const sameNumbers = (a, b) => a === b || (Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((x, i) => x === b[i]));
+export default memo(Message, (prev, next) => prev.msg === next.msg && sameNumbers(prev.imageNo, next.imageNo));
+
+function Message({ msg, imageNo }) {
   const t = useT();
   const isUser = msg.role === "user";
 

@@ -209,16 +209,6 @@ def _sse(event: dict[str, Any]) -> str:
     return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
 
-def _oss_level(effort: str | None) -> str:
-    """把通用 effort 映射成 gpt-oss 接受的思考等級 low/medium/high。"""
-    e = (effort or "").lower()
-    if e in ("minimal", "low"):
-        return "low"
-    if e in ("high", "xhigh", "max"):
-        return "high"
-    return "medium"
-
-
 def _inject_skill(
     messages: list[dict[str, Any]], skill: str | None
 ) -> list[dict[str, Any]]:
@@ -597,10 +587,11 @@ async def run_chat(
     # Ollama 與 Strata（OpenAI 相容）共用下面的主迴圈：strata_client 的介面跟 ollama_client 一樣
     llm = strata_client if engine == "strata" else ollama_client
     can_tools = await llm.model_supports_tools(model)
-    # gpt-oss 支援思考等級：think 開啟時把 effort 映射成 low/medium/high；其他模型維持布林開關
+    # 推理強度：think 開啟時，模型 template 有推理強度（gpt-oss、qwen3.8、qwen4…）就送等級字串，
+    # 換成這個模型能選的；沒有的模型維持布林開關（見 ollama_client.think_levels）
     ollama_think = think
-    if think and effort and "gpt-oss" in model.lower():
-        ollama_think = _oss_level(effort)
+    if think and effort and engine == "ollama":
+        ollama_think = ollama_client.think_value(await ollama_client.model_think_levels(model), effort)
     if engine == "strata":
         # 思考開關＋強度 → reasoning_effort（none/low/medium/high）；context 由伺服器決定
         ollama_think = strata_client.reasoning_effort(think, effort)

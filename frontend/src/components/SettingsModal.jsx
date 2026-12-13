@@ -17,7 +17,7 @@ import WebPanel from "./WebPanel";
 import ModulePicker from "./ModulePicker";
 
 // 各引擎可用的推理強度（統一在設定裡呈現，不需切換引擎即可分別調整）
-// ollama 的 effort 僅 gpt-oss 會用到（其他模型用上方 think 開關）
+// ollama 的 effort 依模型 template 而定（gpt-oss、qwen3.8、qwen4…）；目前引擎是 ollama 時改用所選模型宣告的
 // codex / claude 的 options 是「模型能力未知時」的後備；目前引擎是它們時會改用
 // 所選模型宣告的 efforts（GPT-6 / 6.1 / 5.6 系列多了 max/ultra；Opus 4.6 / Sonnet 4.6 沒有 xhigh、
 // Haiku 4.5（完整 ID claude-haiku-4-5；haiku 別名已是 Haiku 5.5）不支援）
@@ -26,7 +26,7 @@ const EFFORT_ENGINES = [
   { key: "codex", label: "Codex", options: ["low", "medium", "high", "xhigh"] },
   // Strata：reasoning_effort；none＝不思考直接回答（「顯示思考」關掉時也會送 none）
   { key: "strata", label: "Strata", options: ["none", "low", "medium", "high"] },
-  { key: "ollama", label: "Ollama · gpt-oss", options: ["low", "medium", "high"] },
+  { key: "ollama", label: "Ollama", options: ["low", "medium", "high"] },
 ];
 
 export default function SettingsModal({ onClose }) {
@@ -44,8 +44,8 @@ export default function SettingsModal({ onClose }) {
   const eff = normEffort(settings.effort);
   const setEffortFor = (key, v) =>
     setSettings({ effort: { ...normEffort(settings.effort), [key]: v } });
-  // codex / claude：所選模型宣告的推理強度（models 只載目前引擎的清單，故只有目前引擎可得）
-  const modelEfforts = ["codex", "claude_cli", "strata"].includes(settings.engine)
+  // 所選模型宣告的推理強度（models 只載目前引擎的清單，故只有目前引擎可得；ollama 由後端讀模型 template 判斷）
+  const modelEfforts = ["codex", "claude_cli", "strata", "ollama"].includes(settings.engine)
     ? models.find((m) => m.name === settings.chatModel)?.efforts
     : null;
   const effortOptionsFor = (key, fallback) =>
@@ -308,7 +308,7 @@ export default function SettingsModal({ onClose }) {
                 })}
               </div>
               <p className="text-xs text-gray-500">
-                {t("effortHint")} {t("effortHintOss")}
+                {t("effortHint")} {t("effortHintOllama")}
               </p>
             </Field>
             {settings.engine === "ollama" && (

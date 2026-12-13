@@ -1,6 +1,7 @@
 """FastAPI 主程式：REST 代理 + SSE 聊天 + 圖片服務 + 儲存位置設定。"""
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import os
@@ -115,13 +116,11 @@ class ChatRequest(BaseModel):
 
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
-    ollama_ok = True
-    try:
-        await ollama_client.list_models()
-    except Exception:
-        ollama_ok = False
+    # 兩邊同時問；Ollama 只問版本（不抓模型清單），其中一邊慢不會拖到另一邊
     # A1111 的功能都走 MCP：連得上 Forge 的 /mcp、token 也對才算連線
-    a1111 = await mcp_client.check("a1111", settings_store.get_a1111_url())
+    ollama_ok, a1111 = await asyncio.gather(
+        ollama_client.ping(), mcp_client.check("a1111", settings_store.get_a1111_url())
+    )
     out: dict[str, Any] = {"ollama": ollama_ok, "a1111": a1111["ok"]}
     if not a1111["ok"]:
         out["a1111_detail"] = a1111["detail"]

@@ -5,6 +5,7 @@ import asyncio
 import contextvars
 import json
 import logging
+import re
 import time
 from typing import Any, AsyncIterator
 
@@ -68,29 +69,102 @@ async def list_models(refresh: bool = False) -> list[dict[str, Any]]:
         resp.raise_for_status()
         models = resp.json().get("models", [])
 
-        result = []
-        for m in models:
+        # 每個模型的 /api/show 同時問（上限 8 個）：模型多時（上百個）一個一個問，剛啟動的第一次要等好幾秒
+        gate = asyncio.Semaphore(8)
+
+        async def one(m: dict[str, Any]) -> dict[str, Any]:
             name = m["name"]
-            info = await _show(client, name)
+            async with gate:
+                info = await _show(client, name)
             caps = info["caps"]
-            result.append(
-                {
-                    "name": name,
-                    "size": m.get("size"),
-                    "family": m.get("details", {}).get("family"),
-                    "supports_tools": "tools" in caps,
-                    "supports_thinking": "thinking" in caps,
-                    "supports_vision": "vision" in caps,
-                    "context_length": info["ctx"],
-                }
-            )
-        return result
+            return {
+                "name": name,
+                "size": m.get("size"),
+                "family": m.get("details", {}).get("family"),
+                "supports_tools": "tools" in caps,
+                "supports_thinking": "thinking" in caps,
+                "supports_vision": "vision" in caps,
+                "context_length": info["ctx"],
+                # 能選的推理強度（從 template 判斷，見 think_levels）；[]＝只有思考開 / 關。設定頁的下拉用
+                "efforts": info["levels"],
+                "effort_default": info["level_default"],
+            }
+
+        return list(await asyncio.gather(*(one(m) for m in models)))
+
+
+async def ping() -> bool:
+    """Ollama 連得上嗎：只問版本（健康檢查用，不必為了這個抓整份模型清單）。5 秒沒回當連不上。"""
+    try:
+        async with httpx.AsyncClient(timeout=5) as client:
+            resp = await client.get(f"{settings_store.get_ollama_url()}/api/version")
+            return resp.status_code == 200
+    except Exception:  # noqa: BLE001
+        return False
+
+
+# 推理強度：Ollama 的 think 只接受 true / false 和這幾個字串，字串原樣交給模型 template
+# （Jinja template 的 reasoning_effort，gpt-oss 這類 Go template 的 ThinkLevel）。
+# template 不認得的值會讓 Ollama 回 500，所以每個模型能選哪些要看它的 template。
+API_THINK_LEVELS = ("low", "medium", "high", "max")
+_LEVEL_ORDER = ("low", "medium", "high", "xhigh", "max")
+_EFFORT_CHECK = re.compile(r"reasoning_effort[^\n]*?not in \(([^)]*)\)")
+_EFFORT_DEFAULT = re.compile(
+    r"reasoning_effort\s*\|\s*default\(\s*['\"](\w+)['\"]"
+    r"|reasoning_effort\s+if\s+reasoning_effort\s+is\s+not\s+none\s+else\s+['\"](\w+)['\"]"
+)
+
+
+def think_levels(template: str) -> tuple[list[str], str | None]:
+    """從 template 看出這個模型能選的推理強度 → (等級，由低到高；開思考但不指定等級時的預設)。
+
+    - Go template 用 ThinkLevel（gpt-oss）：low / medium / high，預設 medium。
+    - Jinja template 檢查 reasoning_effort（例如 qwen3.8 接受 low / medium / xhigh、預設 xhigh；
+      qwen4 接受 low / high / xhigh / off、預設 high）：能選的＝template 接受的 ∩ Ollama 接受的，
+      再加上 template 的預設（qwen3.8 的 xhigh 只能這樣用到：送 think=true 讓 template 用預設）。
+      off 不列，關思考用「顯示思考過程」開關。
+    - 其他：[]，只有開 / 關。"""
+    if not template:
+        return [], None
+    if "{%" not in template:
+        return (["low", "medium", "high"], "medium") if "ThinkLevel" in template else ([], None)
+    m = _EFFORT_CHECK.search(template)
+    if not m:
+        return [], None
+    accepted = set(re.findall(r"['\"](\w+)['\"]", m.group(1)))
+    d = _EFFORT_DEFAULT.search(template)
+    default = (d.group(1) or d.group(2)) if d else None
+    if default not in accepted:
+        default = None
+    levels = [lv for lv in _LEVEL_ORDER if lv in accepted and (lv in API_THINK_LEVELS or lv == default)]
+    return levels, default
+
+
+def think_value(levels: list[str], effort: str | None) -> bool | str:
+    """開思考時送給 Ollama 的 think：模型沒有推理強度 → true；有就送等級字串。
+    effort 不在模型的清單裡就換成最接近的（一樣近取低的，跟設定頁的顯示一致）；
+    Ollama 不收的等級（template 預設的 xhigh）送 true，讓 template 用它的預設。"""
+    if not levels:
+        return True
+    e = (effort or "").lower()
+    if e == "minimal":
+        e = "low"
+    if e not in levels:
+        rank = _LEVEL_ORDER.index(e) if e in _LEVEL_ORDER else _LEVEL_ORDER.index("medium")
+        e = min(levels, key=lambda lv: (abs(_LEVEL_ORDER.index(lv) - rank), _LEVEL_ORDER.index(lv)))
+    return e if e in API_THINK_LEVELS else True
+
+
+async def model_think_levels(model: str) -> list[str]:
+    """這個模型能選的推理強度（見 think_levels）；問不到回 []。"""
+    async with httpx.AsyncClient(timeout=30) as client:
+        return (await _show(client, model))["levels"]
 
 
 async def _show(client: httpx.AsyncClient, model: str) -> dict[str, Any]:
     if model in _show_cache:
         return _show_cache[model]
-    info = {"caps": [], "ctx": None}
+    info = {"caps": [], "ctx": None, "levels": [], "level_default": None}
     try:
         resp = await client.post(
             f"{settings_store.get_ollama_url()}/api/show",
@@ -100,6 +174,8 @@ async def _show(client: httpx.AsyncClient, model: str) -> dict[str, Any]:
         resp.raise_for_status()
         d = resp.json()
         info["caps"] = d.get("capabilities", []) or []
+        if "thinking" in info["caps"]:
+            info["levels"], info["level_default"] = think_levels(d.get("template") or "")
         mi = d.get("model_info", {}) or {}
         for k, v in mi.items():
             if k.endswith("context_length"):
