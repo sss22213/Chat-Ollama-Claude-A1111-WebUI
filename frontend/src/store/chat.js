@@ -810,6 +810,14 @@ export const useChat = create(
               { url: e.url, params: e.params, info: e.info || "", at: (m.content || "").length },
             ],
           }));
+        } else if (e.type === "warm") {
+          // 查表型模型（Qwen4）送出前把查表讀進記憶體的進度；讀完就拿掉
+          patch({
+            warm:
+              e.state === "reading"
+                ? { value: e.value || 0, done: e.done || 0, total: e.total || 0, rate: e.rate || 0 }
+                : null,
+          });
         } else if (e.type === "skills") {
           // 觸發時才載入：這則回覆用了哪些技能（存在訊息上，下一輪送回去沿用）
           patch({ skills: e.skills || [], skillNames: e.names || [] });

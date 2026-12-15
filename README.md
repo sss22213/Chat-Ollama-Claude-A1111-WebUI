@@ -500,6 +500,14 @@ The top-bar selector switches the **AI engine**:
   not take as a string (Qwen3.8's default `xhigh`) is sent as `think: true`, so the template uses
   its own default; a setting the selected model lacks is replaced by its nearest level instead of
   a value the template would reject. Models without levels keep the thinking on / off switch.
+  **Lookup-table models on a hard disk** (Qwen4 and similar): these GGUFs keep a large table
+  (`per_layer_token_embd.weight`, 13.4 GiB for Qwen4 35B) in the model file, and Ollama reads it from
+  the memory-mapped file for every token. Until that part of the file is in the page cache, each
+  token waits for the disk, so a reply can start minutes late when the models are on an HDD. Set
+  `OLLAMA_MODELS_DIR` in `.env` to Ollama's `models` folder (mounted read-only) and the app reads
+  that byte range sequentially before it sends the chat to Ollama (about 200 MB/s on an HDD, a bit
+  over a minute for Qwen4), showing the progress in the chat. Nothing is read when the table is
+  already in memory, when the file is on an SSD, or when the model has no such table.
 - **Claude CLI** — uses your **already-logged-in `claude` (Claude Code)**. The CLI is launched
   with `--tools ""` (all built-in tools disabled, so Claude never touches the backend
   filesystem) and with the app's MCP gateway attached for this conversation only
@@ -1157,6 +1165,7 @@ that paragraph; older messages without `at` show their images at the end as befo
 | `backend/tools.py` | tool schemas: `generate_image` / `edit_image` / `read_png_info` / `web_search` / `fetch_url`; model-written tags are de-duplicated (no count or length cap) |
 | `backend/chat_runs.py` | Chat replies as background jobs: one per conversation, builds and saves the reply from its events, lets pages attach (current content, then live events), stop, time limit |
 | `backend/ollama_client.py` | Ollama engine (chat stream, models, capabilities, context length, per-model reasoning effort levels read from the chat template, thinking switch with automatic no-thinking retry + user notices, unload / reload a model with the chat's `num_ctx`) |
+| `backend/ollama_warm.py` | Lookup-table models (Qwen4): finds the `token_embd` tensors in the GGUF header, estimates whether they are in the page cache, and reads them into memory before the chat is sent to Ollama |
 | `backend/claude_client.py` | Claude CLI engine (subprocess `claude -p` stream-json; tools via native MCP: `--mcp-config` with the gateway session) |
 | `backend/codex_client.py` | OpenAI Codex CLI engine (subprocess `codex exec --json`; chat + vision via `-i`; tools via native MCP, built-in tools off) |
 | `backend/comics_store.py` | Comic projects + storyboard versions persisted in SQLite (`DATA_DIR/comics.db`) for the Comic Studio library |

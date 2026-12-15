@@ -39,6 +39,8 @@ services:
       CODEX_MODELS: ${CODEX_MODELS:-}
       # 提示詞歷史：容器內固定讀此掛載點；實際主機目錄由下方 volume 的 PROMPT_HISTORY_DIR 決定。
       PROMPT_HISTORY_DIR: /data/prompt-history
+      # Ollama 的模型檔（查表型模型的預讀）：容器內固定讀此掛載點；主機目錄由下方 volume 的 OLLAMA_MODELS_DIR 決定。
+      OLLAMA_MODELS_DIR: /ollama-models
       # 技能腳本（設定頁「允許技能執行腳本」）：要透傳給腳本的環境變數名稱（逗號分隔，
       # 例如 CIVITAI_API_KEY）。列出的變數也要像下面這樣一併傳進容器，compose 不會自動帶入。
       # 另一個做法：把 KEY=VALUE 寫在 backend/data/skill-work/<技能>/.env（volume 內，免重啟）。
@@ -78,6 +80,11 @@ services:
       # 在 .env 設 PROMPT_HISTORY_DIR=/home/<你>/.../extensions/sd-webui-prompt-history/data 啟用；
       # 未設則掛空目錄、頂欄不顯示「歷史」按鈕。用「絕對路徑」。
       - ${PROMPT_HISTORY_DIR:-./backend/.history-empty}:/data/prompt-history:ro
+      # Ollama 的模型檔，唯讀：Qwen4 這類模型有一張 13 GiB 的查表留在模型檔裡，模型放在傳統硬碟時，
+      # 聊天送出前先把它讀進記憶體（聊天畫面會顯示進度），不然每個 token 都在等硬碟。
+      # 在 .env 設 OLLAMA_MODELS_DIR=/mnt/ollama/models（Ollama 的 models 目錄，底下有 blobs/）啟用；
+      # 未設則掛空目錄、功能關閉。要跟 Ollama 容器掛的是同一個主機目錄。用「絕對路徑」。
+      - ${OLLAMA_MODELS_DIR:-./backend/.ollama-models-empty}:/ollama-models:ro
       # 圖片庫的資料夾（預設在主機 backend/data/ 底下）：
       #   image-cache  縮圖與搜尋索引（可以整個刪掉，打開圖片庫時會重建）
       #   image-trash  在圖片庫刪除的圖先移到這裡，可以還原；「清空垃圾桶」才真的刪掉。

@@ -13,6 +13,7 @@ import a1111_client
 import claude_client
 import codex_client
 import ollama_client
+import ollama_warm
 import settings_store
 import skill_router
 import skill_tools
@@ -537,10 +538,15 @@ async def run_chat(
 ) -> AsyncIterator[str]:
     """主迴圈，yield SSE 字串。
 
-    事件型別：skills / thinking / token / tool_call / progress / image / sources / usage / error / done
+    事件型別：warm / skills / thinking / token / tool_call / progress / image / sources / usage / error / done
     """
     # 觸發時才載入：先判斷這一輪要哪些技能，之後就跟手動指定那幾個一樣。
     # 要在剝掉 skills_loaded 之前（上一輪用了哪些靠它），判斷時就把 skills 事件送出去
+    # 查表型模型（Qwen4 這類）放在傳統硬碟時：先把查表讀進記憶體再交給 Ollama，不然每個 token 都在等硬碟。
+    # 要在下面的技能判斷之前（判斷也是用同一個模型）。不需要讀時這裡什麼都不做
+    if engine == "ollama":
+        async for ev in ollama_warm.ensure(model):
+            yield _sse(ev)
     lazy = skills_store.parse_selection(skill) == [skills_store.LAZY]
     active_skills: list[str] = []
     ckpt: str | None = None

@@ -111,6 +111,11 @@ CODEX_SANDBOX_MODE = os.getenv("CODEX_SANDBOX_MODE", "read-only")
 # docker 模式由 compose 固定掛到 /data/prompt-history；本機開發可直接指主機路徑。
 PROMPT_HISTORY_DIR = os.getenv("PROMPT_HISTORY_DIR", "").strip()
 
+# ---- Ollama 的模型檔（查表型模型的預讀，見 ollama_warm.py）----
+# Ollama 的 models 目錄（底下有 blobs/），唯讀就好。有設、而且模型帶著留在檔案裡的大查表（Qwen4）時，
+# 聊天送出前會先把查表讀進記憶體。空字串＝功能關閉。docker 模式由 compose 固定掛到 /ollama-models。
+OLLAMA_MODELS_DIR = os.getenv("OLLAMA_MODELS_DIR", "").strip()
+
 # ---- 技能（Agent Skills）外掛 ----
 # 放 SKILL.md 外掛的目錄；每個子資料夾＝一個技能（SKILL.md + 選用 references/ scripts/）。
 # 相容 Anthropic / Codex 的 Agent Skill 格式，社群 skill 可直接放進來。

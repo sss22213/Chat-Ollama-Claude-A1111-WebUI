@@ -155,6 +155,15 @@ def think_value(levels: list[str], effort: str | None) -> bool | str:
     return e if e in API_THINK_LEVELS else True
 
 
+_BLOB_FROM = re.compile(r"(?m)^FROM\s+\S*/blobs/(sha256-[0-9a-f]{64})\s*$")
+
+
+async def model_blobs(model: str) -> list[str]:
+    """這個模型的檔案在 Ollama models/blobs 底下的檔名（sha256-…）；問不到回 []。"""
+    async with httpx.AsyncClient(timeout=30) as client:
+        return (await _show(client, model))["blobs"]
+
+
 async def model_think_levels(model: str) -> list[str]:
     """這個模型能選的推理強度（見 think_levels）；問不到回 []。"""
     async with httpx.AsyncClient(timeout=30) as client:
@@ -164,7 +173,7 @@ async def model_think_levels(model: str) -> list[str]:
 async def _show(client: httpx.AsyncClient, model: str) -> dict[str, Any]:
     if model in _show_cache:
         return _show_cache[model]
-    info = {"caps": [], "ctx": None, "levels": [], "level_default": None}
+    info = {"caps": [], "ctx": None, "levels": [], "level_default": None, "blobs": []}
     try:
         resp = await client.post(
             f"{settings_store.get_ollama_url()}/api/show",
@@ -174,6 +183,8 @@ async def _show(client: httpx.AsyncClient, model: str) -> dict[str, Any]:
         resp.raise_for_status()
         d = resp.json()
         info["caps"] = d.get("capabilities", []) or []
+        # Modelfile 的 FROM …/blobs/sha256-…：這個模型的檔案（模型本體、投影器），查表預讀用
+        info["blobs"] = _BLOB_FROM.findall(d.get("modelfile") or "")
         if "thinking" in info["caps"]:
             info["levels"], info["level_default"] = think_levels(d.get("template") or "")
         mi = d.get("model_info", {}) or {}

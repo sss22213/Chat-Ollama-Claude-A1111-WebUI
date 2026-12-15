@@ -84,6 +84,9 @@ function Message({ msg, imageNo }) {
         {msg.compacted && <CompactBadge notices={msg.notices} />}
         {Array.isArray(msg.skills) && <SkillsBadge names={msg.skillNames} slugs={msg.skills} />}
 
+        {/* 查表型模型：送給 Ollama 前先把查表讀進記憶體（只在回覆進行中顯示） */}
+        {msg.warm && msg.status === "streaming" && <WarmActivity warm={msg.warm} />}
+
         {msg.thinking ? (
           <Thinking text={msg.thinking} streaming={msg.status === "streaming"} />
         ) : null}
@@ -155,6 +158,7 @@ function Message({ msg, imageNo }) {
         {msg.status === "streaming" &&
           !msg.content &&
           !msg.thinking &&
+          !msg.warm &&
           !msg.toolRunning && (
             <StreamingDots />
           )}
@@ -279,6 +283,33 @@ function WebActivity({ toolName }) {
 
 // 技能 API 工具（tools.json 宣告的自訂工具）執行中的提示
 // 技能工具執行中；MCP 工具有回報進度時（例如 MMD 算圖、sd.cpp 改圖）顯示百分比與目前階段
+// 模型的查表正從硬碟讀進記憶體（backend/ollama_warm.py）：已讀 / 全部、速度、估計還要多久
+function WarmActivity({ warm }) {
+  const t = useT();
+  const gib = (n) => (n / 2 ** 30).toFixed(1);
+  const pct = Math.round((warm.value || 0) * 100);
+  const left = warm.rate > 0 ? Math.max(0, Math.round((warm.total - warm.done) / warm.rate)) : null;
+  return (
+    <div className="space-y-1.5 rounded-lg bg-ink-800 px-3 py-2 text-sm text-sky-300" data-testid="warm-activity">
+      <div className="flex min-w-0 items-center gap-2">
+        <Loader2 size={15} className="shrink-0 animate-spin" />
+        <span className="min-w-0 truncate">{t("warmReading")}</span>
+        <span className="ml-auto shrink-0 tabular-nums text-xs text-gray-400">{pct}%</span>
+      </div>
+      <div className="h-1 w-full overflow-hidden rounded-full bg-ink-700">
+        <div
+          className="h-full rounded-full bg-sky-400/80 transition-all duration-300"
+          style={{ width: `${Math.max(pct, 3)}%` }}
+        />
+      </div>
+      <div className="truncate text-xs tabular-nums text-gray-400">
+        {t("warmDetail", { done: gib(warm.done), total: gib(warm.total), rate: Math.round(warm.rate / 2 ** 20) })}
+        {left != null ? ` · ${t("warmLeft", { s: left })}` : ""}
+      </div>
+    </div>
+  );
+}
+
 function ToolActivity({ toolName, progress }) {
   const t = useT();
   const pct = Math.round((progress?.value || 0) * 100);

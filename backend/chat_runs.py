@@ -97,6 +97,10 @@ class ChatRun:
             m["images"].append({"url": e.get("url"), "params": e.get("params"), "info": e.get("info") or "",
                                 "at": _js_len(m["content"])})
             m.update(toolRunning=False, progress=None)
+        elif t == "warm":
+            # 查表預讀的進度（ollama_warm）；讀完就拿掉
+            m["warm"] = ({"value": e.get("value") or 0, "done": e.get("done") or 0, "total": e.get("total") or 0,
+                          "rate": e.get("rate") or 0} if e.get("state") == "reading" else None)
         elif t == "skills":
             # 觸發時才載入：這則回覆用了哪些技能（下一輪由前端當 skills_loaded 送回來沿用）
             m.update(skills=list(e.get("skills") or []), skillNames=list(e.get("names") or []))
