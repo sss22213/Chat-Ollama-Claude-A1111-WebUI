@@ -85,7 +85,7 @@ async def list_models(refresh: bool = False) -> list[dict[str, Any]]:
                 "supports_thinking": "thinking" in caps,
                 "supports_vision": "vision" in caps,
                 "context_length": info["ctx"],
-                # 能選的推理強度（從 template 判斷，見 think_levels）；[]＝只有思考開 / 關。設定頁的下拉用
+                # 能選的推理強度（Ollama 回報的，否則從 template 判斷，見 _show）；[]＝只有思考開 / 關。設定頁的下拉用
                 "efforts": info["levels"],
                 "effort_default": info["level_default"],
             }
@@ -140,10 +140,26 @@ def think_levels(template: str) -> tuple[list[str], str | None]:
     return levels, default
 
 
-def think_value(levels: list[str], effort: str | None) -> bool | str:
+def reported_think_levels(thinking: Any) -> tuple[list[str], str | None]:
+    """Ollama 自己回報的推理強度（/api/show 的 thinking：{"values": [...], "default": ...}）
+    → (等級，由低到高；預設)。用 Ollama 內建 renderer 的模型（例如 Muse Glimmer 1.5：
+    low / medium / high / xhigh，預設 xhigh）才有；這種模型的 template 只有 {{ .Prompt }}，
+    從 template 看不出等級。values 裡的 false 是「關閉思考」，不算等級。沒回報 → ([], None)。"""
+    if not isinstance(thinking, dict):
+        return [], None
+    values = [v for v in thinking.get("values") or [] if isinstance(v, str) and v]
+    levels = [lv for lv in _LEVEL_ORDER if lv in values] + [v for v in values if v not in _LEVEL_ORDER]
+    default = thinking.get("default")
+    return levels, default if default in levels else None
+
+
+def think_value(
+    levels: list[str], effort: str | None, sendable: tuple[str, ...] | list[str] = API_THINK_LEVELS
+) -> bool | str:
     """開思考時送給 Ollama 的 think：模型沒有推理強度 → true；有就送等級字串。
     effort 不在模型的清單裡就換成最接近的（一樣近取低的，跟設定頁的顯示一致）；
-    Ollama 不收的等級（template 預設的 xhigh）送 true，讓 template 用它的預設。"""
+    Ollama 不收的等級（template 預設的 xhigh）送 true，讓 template 用它的預設。
+    sendable：能原樣送給 Ollama 的等級；模型的等級是 Ollama 自己回報的時候，就是那份清單。"""
     if not levels:
         return True
     e = (effort or "").lower()
@@ -152,7 +168,7 @@ def think_value(levels: list[str], effort: str | None) -> bool | str:
     if e not in levels:
         rank = _LEVEL_ORDER.index(e) if e in _LEVEL_ORDER else _LEVEL_ORDER.index("medium")
         e = min(levels, key=lambda lv: (abs(_LEVEL_ORDER.index(lv) - rank), _LEVEL_ORDER.index(lv)))
-    return e if e in API_THINK_LEVELS else True
+    return e if e in sendable else True
 
 
 _BLOB_FROM = re.compile(r"(?m)^FROM\s+\S*/blobs/(sha256-[0-9a-f]{64})\s*$")
@@ -170,10 +186,18 @@ async def model_think_levels(model: str) -> list[str]:
         return (await _show(client, model))["levels"]
 
 
+async def model_think_value(model: str, effort: str | None) -> bool | str:
+    """開思考時要送給這個模型的 think（見 think_value）。"""
+    async with httpx.AsyncClient(timeout=30) as client:
+        info = await _show(client, model)
+    return think_value(info["levels"], effort, info["sendable"])
+
+
 async def _show(client: httpx.AsyncClient, model: str) -> dict[str, Any]:
     if model in _show_cache:
         return _show_cache[model]
-    info = {"caps": [], "ctx": None, "levels": [], "level_default": None, "blobs": []}
+    info = {"caps": [], "ctx": None, "levels": [], "level_default": None,
+            "sendable": API_THINK_LEVELS, "blobs": []}
     try:
         resp = await client.post(
             f"{settings_store.get_ollama_url()}/api/show",
@@ -186,7 +210,12 @@ async def _show(client: httpx.AsyncClient, model: str) -> dict[str, Any]:
         # Modelfile 的 FROM …/blobs/sha256-…：這個模型的檔案（模型本體、投影器），查表預讀用
         info["blobs"] = _BLOB_FROM.findall(d.get("modelfile") or "")
         if "thinking" in info["caps"]:
-            info["levels"], info["level_default"] = think_levels(d.get("template") or "")
+            # Ollama 自己回報的等級優先（內建 renderer 的模型）；沒有才從 template 判斷
+            info["levels"], info["level_default"] = reported_think_levels(d.get("thinking"))
+            if info["levels"]:
+                info["sendable"] = tuple(info["levels"])
+            else:
+                info["levels"], info["level_default"] = think_levels(d.get("template") or "")
         mi = d.get("model_info", {}) or {}
         for k, v in mi.items():
             if k.endswith("context_length"):

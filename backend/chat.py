@@ -597,7 +597,7 @@ async def run_chat(
     # 換成這個模型能選的；沒有的模型維持布林開關（見 ollama_client.think_levels）
     ollama_think = think
     if think and effort and engine == "ollama":
-        ollama_think = ollama_client.think_value(await ollama_client.model_think_levels(model), effort)
+        ollama_think = await ollama_client.model_think_value(model, effort)
     if engine == "strata":
         # 思考開關＋強度 → reasoning_effort（none/low/medium/high）；context 由伺服器決定
         ollama_think = strata_client.reasoning_effort(think, effort)
@@ -758,7 +758,7 @@ async def run_chat(
                 else:
                     key = f"{name}:{json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)}"
                     if key in seen_calls:
-                        convo.append({"role": "tool", "content": _REPEAT_CALL_NOTE})
+                        convo.append({"role": "tool", "tool_name": name, "content": _REPEAT_CALL_NOTE})
                         continue
                     seen_calls.add(key)
                     fresh = True
@@ -766,9 +766,10 @@ async def run_chat(
                 loaded_before = len(active_skills)
                 async for content in tool_gateway.run(tool_ctx, name, args):
                     if isinstance(content, str):
-                        convo.append({"role": "tool", "content": content})
+                        convo.append({"role": "tool", "tool_name": name, "content": content})
                     elif content.get("type") == "_tool_result":
                         tool_msg = _tool_message_with_images(content, can_see)
+                        tool_msg["tool_name"] = name
                         if tool_msg.get("generated_image"):
                             # 只留最新一張生成圖給模型看（多圖故事不會把 context 塞滿）
                             for old in convo:
