@@ -119,6 +119,7 @@ function LoadingState() {
 
 function EmptyState() {
   const t = useT();
+  const gemini = useChat((s) => s.settings.engine === "gemini");
   return (
     <div className="flex flex-col items-center justify-center gap-3 py-24 text-center text-gray-400">
       <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-ink-800">
@@ -126,7 +127,7 @@ function EmptyState() {
       </div>
       <h1 className="text-xl font-semibold text-gray-200">{t("emptyTitle")}</h1>
       <p className="max-w-md text-sm leading-relaxed">
-        {t("emptyDesc")}
+        {t(gemini ? "geminiDesc" : "emptyDesc")}
         <br />
         {t("emptyHint")}
       </p>

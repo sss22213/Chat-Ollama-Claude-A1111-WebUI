@@ -1,3 +1,4 @@
+import EngineOptions, { modelLabel } from "./EngineOptions";
 import { useEffect } from "react";
 import {
   Settings,
@@ -17,7 +18,7 @@ import {
   Check,
   AlertCircle,
 } from "lucide-react";
-import { useChat, skillSelection, SKILL_MODES } from "../store/chat";
+import { useChat, activeChatModel, skillSelection, SKILL_MODES } from "../store/chat";
 import { useT } from "../i18n";
 import { navigate } from "../Root";
 
@@ -34,7 +35,6 @@ export default function TopBar({
   const models = useChat((s) => s.models);
   const settings = useChat((s) => s.settings);
   const setSettings = useChat((s) => s.setSettings);
-  const engines = useChat((s) => s.engines);
   const features = useChat((s) => s.features);
   const skills = useChat((s) => s.skills);
   const setEngine = useChat((s) => s.setEngine);
@@ -48,10 +48,7 @@ export default function TopBar({
 
   // 對話沿用自己的 model；變更時同步到對話與全域預設。
   // 若對話的 model 不在目前引擎的清單中（例如切換引擎後），退回全域預設。
-  const rawModel = currentConversation?.model || settings.chatModel;
-  const activeModel = models.some((m) => m.name === rawModel)
-    ? rawModel
-    : settings.chatModel;
+  const activeModel = activeChatModel({ models, settings }, currentConversation);
   const activeModelMeta = models.find((m) => m.name === activeModel);
   const toolsAvailable = !!activeModelMeta?.supports_tools;
   const selectedSkills = skillSelection(settings);
@@ -94,16 +91,7 @@ export default function TopBar({
         title={t("engine")}
         className="max-w-[7.5rem] shrink-0 rounded-lg border border-ink-600 bg-ink-800 px-2 py-1.5 text-sm outline-none focus:border-ink-500 md:max-w-none"
       >
-        <option value="ollama">Ollama</option>
-        <option value="claude_cli" disabled={!engines.claude_cli}>
-          {engines.claude_cli ? "Claude CLI" : `Claude CLI · ${t("engineUnavailable")}`}
-        </option>
-        <option value="codex" disabled={!engines.codex}>
-          {engines.codex ? "Codex CLI" : `Codex CLI · ${t("engineUnavailable")}`}
-        </option>
-        <option value="strata" disabled={!engines.strata}>
-          {engines.strata ? "Strata" : `Strata · ${t("engineUnavailable")}`}
-        </option>
+        <EngineOptions />
       </select>
 
       {/* 模型選擇 */}
@@ -115,15 +103,11 @@ export default function TopBar({
         >
           {models.length === 0 && <option>{t("modelLoading")}</option>}
           {models.map((m) => (
-            <option key={m.name} value={m.name}>
+            <option key={m.name} value={m.name} title={m.name}>
               {(m.supports_tools ? "🔧" : "") +
                 (m.supports_vision ? "👁" : "") +
                 (m.supports_tools || m.supports_vision ? " " : "")}
-              {m.name}
-              {/* 後端給的顯示名稱（例如 Claude 別名 opus → Opus 5.5）；與 name 相同時不重複 */}
-              {m.label && m.label.toLowerCase() !== m.name.toLowerCase()
-                ? ` · ${m.label}`
-                : ""}
+              {modelLabel(m, true)}
             </option>
           ))}
         </select>

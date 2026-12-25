@@ -19,8 +19,10 @@ import shutil
 import tempfile
 from typing import Any, AsyncIterator
 
+from cli_prompt import build_prompt as _build_prompt, guess_media_type as _guess_media_type
 from config import (
     CODEX_BIN,
+    CODEX_CATALOG,
     CODEX_CONTEXT_LENGTH,
     CODEX_EXTRA_ARGS,
     CODEX_MODELS,
@@ -57,7 +59,7 @@ def resolve_bin() -> str | None:
     found = shutil.which("codex")
     if found:
         return found
-    # 掛載進容器時 binary 在版本化路徑下（如 0.169.0-x86_64-unknown-linux-musl），依版號取最新
+    # 掛載進容器時 binary 在版本化路徑下（如 0.179.0-x86_64-unknown-linux-musl），依版號取最新
     cands = sorted(
         glob.glob(f"{_codex_home()}/packages/standalone/releases/*/bin/codex"),
         key=_release_key,
@@ -101,79 +103,44 @@ def _cached_models() -> list[dict[str, Any]]:
         return []
 
 
+_CODEX_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
+
+
+def _fallback(slug: str) -> dict[str, Any]:
+    if slug not in CODEX_CATALOG:
+        return {"slug": slug, "label": slug, "context_length": CODEX_CONTEXT_LENGTH, "efforts": []}
+    label, context, highest = CODEX_CATALOG[slug]
+    return {
+        "slug": slug, "label": label, "context_length": context,
+        "efforts": list(_CODEX_EFFORTS[:_CODEX_EFFORTS.index(highest) + 1]),
+    }
+
+
+def _model_info(model: str) -> dict[str, Any]:
+    return next((m for m in _cached_models() if m["slug"] == model), None) or _fallback(model)
+
+
 def context_length_for(model: str) -> int:
-    """該模型的 context 長度（快取有就用快取，否則退回預設值）。"""
-    for m in _cached_models():
-        if m["slug"] == model:
-            return m["context_length"]
-    return CODEX_CONTEXT_LENGTH
+    return _model_info(model)["context_length"]
 
 
 def list_models() -> list[dict[str, Any]]:
-    # 優先用環境變數覆寫，其次用 codex 快取的帳號可用模型，最後退回內建預設
-    env = os.getenv("CODEX_MODELS")
-    if env:
-        cached = {m["slug"]: m for m in _cached_models()}
-        models = [
-            cached.get(s.strip()) or {"slug": s.strip()}
-            for s in env.split(",")
-            if s.strip()
-        ]
-    else:
-        models = _cached_models() or [{"slug": s} for s in CODEX_MODELS]
+    cached = {m["slug"]: m for m in _cached_models()}
+    pinned = [s.strip() for s in os.getenv("CODEX_MODELS", "").split(",") if s.strip()]
+    slugs = pinned or list(cached) or CODEX_MODELS
+    models = [cached.get(slug) or _fallback(slug) for slug in slugs]
     return [
         {
             "name": m["slug"],
-            "label": m.get("label") or m["slug"],  # 目錄的 display_name（如 GPT-6-Astra）
-            # 生圖透過 --output-schema 結構化輸出可靠取得意圖（見 chat._run_codex）。
+            "label": m["label"],
             "supports_tools": True,
-            "supports_vision": True,  # -i 附圖
-            "context_length": m.get("context_length") or CODEX_CONTEXT_LENGTH,
-            # 該模型支援的推理強度（GPT-6 / 6.1 / 5.6 系列多了 max/ultra）；前端下拉用
-            "efforts": m.get("efforts") or [],
+            "supports_vision": True,
+            "context_length": m["context_length"],
+            "efforts": m["efforts"],
             "engine": "codex",
         }
         for m in models
     ]
-
-
-def _guess_media_type(b64: str) -> str:
-    if b64.startswith("iVBOR"):
-        return "image/png"
-    if b64.startswith("/9j/"):
-        return "image/jpeg"
-    if b64.startswith("UklGR"):
-        return "image/webp"
-    if b64.startswith("R0lGOD"):
-        return "image/gif"
-    return "image/png"
-
-
-def _build_prompt(messages: list[dict[str, Any]], system: str) -> tuple[str, list[str]]:
-    """把對話攤平成單一提示字串（含 system 與歷史）；回傳 (prompt, 當前訊息的圖片b64)。"""
-    turns = [m for m in messages if m.get("role") in ("user", "assistant")]
-    last_user = max(
-        (i for i, m in enumerate(turns) if m.get("role") == "user"),
-        default=len(turns) - 1,
-    )
-    history = turns[:last_user] if turns else []
-    current = turns[last_user] if turns else {"role": "user", "content": ""}
-
-    parts: list[str] = []
-    if system:
-        parts.append(system.strip())
-    if history:
-        lines = []
-        for m in history:
-            c = (m.get("content") or "").strip()
-            if c:
-                who = "User" if m.get("role") == "user" else "Assistant"
-                lines.append(f"{who}: {c}")
-        if lines:
-            parts.append("Conversation so far:\n" + "\n".join(lines))
-    cur = (current.get("content") or "").strip()
-    parts.append((("Current user message:\n" if history else "") + cur) or "(no text)")
-    return "\n\n".join(parts), (current.get("images") or [])
 
 
 def _args(
@@ -213,12 +180,6 @@ def _write_images(images: list[str]) -> list[str]:
         os.close(fd)
         paths.append(path)
     return paths
-
-
-# 會轉給 CLI 的推理強度（codex 0.169.0 目錄出現的全集）；個別模型的支援範圍見 models_cache
-# （max/ultra 只有部分模型有）。minimal 已經沒有模型提供，0.169.0 執行檔裡也找不到這個等級，
-# 所以不再轉送：設定殘留 minimal 時不帶 model_reasoning_effort，交給模型預設
-_CODEX_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
 
 
 def _reasoning_cfg(think: bool, effort: str | None) -> list[str]:
@@ -282,7 +243,8 @@ async def _exec(
         return
 
     image_paths = _write_images(images)
-    cfg = _reasoning_cfg(think, effort)
+    supported = _model_info(model)["efforts"]
+    cfg = _reasoning_cfg(think, effort if not supported or effort in supported else None)
     proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -409,7 +371,7 @@ async def chat_stream(
     messages: list[dict[str, Any]],
     system: str,
     think: bool = False,  # 開啟時請 codex 吐出思考摘要（當 thinking 顯示）
-    effort: str | None = None,  # 推理強度：low/medium/high/xhigh/max/ultra，依模型（低＝更快）
+    effort: str | None = None,  # 推理強度：low 到 persistent，依模型（低＝更快）
     mcp_url: str | None = None,  # webui MCP 閘道：codex 直接呼叫它的工具
 ) -> AsyncIterator[dict[str, Any]]:
     gen = _run_freeform(model, messages, system, think=think, effort=effort, mcp_url=mcp_url)

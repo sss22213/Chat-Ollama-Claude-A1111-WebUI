@@ -3,14 +3,15 @@
 An Open WebUI–style chat interface that wires together a local **Ollama** LLM and
 **A1111 (Stable Diffusion WebUI)**. The model decides on its own when to generate an
 image (every engine calls its tools through MCP: native function calling on Ollama / Strata,
-native MCP on the Claude and Codex CLIs), and the result is rendered inline in the
+native MCP on the Claude, Codex and Gemini CLIs), and the result is rendered inline in the
 conversation. You can also switch the AI engine between **Ollama**, your logged-in
-**Claude CLI**, your logged-in **OpenAI Codex CLI**, and a local **Strata** server.
+**Claude CLI**, your logged-in **OpenAI Codex CLI**, **Gemini** through Antigravity CLI, and a local **Strata** server.
 
 ![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)
 ![chat: ollama](https://img.shields.io/badge/chat-ollama-blue)
 ![chat: claude--cli](https://img.shields.io/badge/chat-claude--cli-orange)
 ![chat: codex--cli](https://img.shields.io/badge/chat-codex--cli-black)
+![chat: gemini](https://img.shields.io/badge/chat-Gemini-4285F4)
 ![chat: strata](https://img.shields.io/badge/chat-strata-purple)
 ![image: A1111](https://img.shields.io/badge/image-A1111-green)
 
@@ -24,10 +25,10 @@ conversation. You can also switch the AI engine between **Ollama**, your logged-
 
 - 🔀 **Switchable AI engine** — toggle in the top bar between **Ollama** (local models),
   **Claude CLI** (your logged-in Claude Code), **OpenAI Codex CLI** (your logged-in
-  `codex`) and **Strata** (a local LLM server with an OpenAI-compatible API, see
+  `codex`), **Gemini** (Google Antigravity CLI, `agy`) and **Strata** (a local LLM server with an OpenAI-compatible API, see
   [Strata](https://github.com/sss22213/Strata)). All of them can generate images on their own
-  (Ollama and Strata via native tools, Claude and Codex via native MCP — see
-  [Tools and MCP](#tools-and-mcp)); Ollama, Claude and Codex also see images (vision). Strata uses the same tool loop as
+  (Ollama and Strata via native tools, Claude, Codex and Gemini via native MCP — see
+  [Tools and MCP](#tools-and-mcp)); Ollama, Claude, Codex and Gemini also see images (vision). Strata uses the same tool loop as
   Ollama (image tools, web search, skill tools), streams its thinking, maps the thinking
   switch and effort to `reasoning_effort` (none / low / medium / high) and shows its server's
   context in the usage meter. Its API key is entered in **Settings → Service sources**; it is
@@ -164,7 +165,7 @@ conversation. You can also switch the AI engine between **Ollama**, your logged-
   (`edit_image`); any generated image also has a "redraw from this" button.
 - 🌐 **Web search** — when enabled, the model can call `web_search` / `fetch_url` to
   look things up and read pages, with clickable sources (DuckDuckGo by default, no key;
-  SearXNG optional). *(Ollama engine.)*
+  SearXNG optional).
 - 🧠 **Context management** — adjustable `num_ctx` (unlock a model's full context), a
   live **usage meter** (used / limit) in the top bar, one-click **compact** that
   summarizes older messages while keeping the latest exchange, and an optional
@@ -329,6 +330,8 @@ conversation. You can also switch the AI engine between **Ollama**, your logged-
 - For the **Codex CLI engine** (optional): the `codex` CLI logged in on the host. Its whole
   `~/.codex` (static binary + credentials + model cache) is mounted into the container — no
   in-image install needed (see below).
+- For **Gemini** (optional), sign in with Google through `agy login`. Docker needs the Linux
+  `agy` executable and the login directory. See [Gemini](#gemini).
 - For **Prompt history** (optional): the A1111 `sd-webui-prompt-history` extension; mount its
   `data` folder into the container (read-only) so the WebUI can read your past generations.
 - For **image editing** (optional): the stable-diffusion.cpp server with its A1111 bridge and MCP
@@ -368,7 +371,7 @@ docker compose down         # stop
 
 Optional: copy `.env.example` → `.env` to set `WEBUI_PORT`, override
 `OLLAMA_URL` / `A1111_URL` / `SDCPP_URL` / `MMD_URL` and the MCP tokens, or enable the Claude (`CLAUDE_CREDS_DIR`) / Codex
-(`CODEX_CREDS_DIR`) engines.
+(`CODEX_CREDS_DIR`) / Gemini (`GEMINI_BIN`, `GEMINI_CREDS_DIR`) engines.
 
 > **Linux note:** the backend uses `extra_hosts: host.docker.internal:host-gateway`
 > to reach the host (requires Docker 20.10+). To instead put this WebUI on the same
@@ -409,7 +412,7 @@ npm run dev
 4. **Redraw:** attach an image and say *"make this watercolor"* → the model runs img2img;
    or click 🖌️ "redraw from this" on any generated image.
 5. **Web search:** turn on 🌐 "Web search" in the top bar, then ask something current →
-   the model searches, reads pages, and cites clickable sources. *(Ollama engine.)*
+   the model searches, reads pages, and cites clickable sources.
 6. **PNG Info:** click 📄 on a generated image, or on an uploaded thumbnail, to read its
    embedded generation parameters; "apply to settings" reproduces them. You can also just
    ask the model "what prompt made this?".
@@ -488,7 +491,7 @@ npm run dev
 > **Tip:** these are SDXL / Pony / Illustrious anime checkpoints — comma-separated English
 > danbooru-style tags work best. The system prompt already nudges the model to write them.
 
-## AI engines: Ollama / Claude CLI / Codex CLI / Strata
+## AI engines: Ollama / Claude CLI / Codex CLI / Gemini / Strata
 
 The top-bar selector switches the **AI engine**:
 
@@ -516,6 +519,7 @@ The top-bar selector switches the **AI engine**:
   progress and images live, and Claude sees the picture it made. Vision (base64 image input)
   is supported too.
 - **Codex CLI** — your logged-in `codex`, with the same MCP gateway (see below).
+- **Gemini (agy)** uses your Antigravity CLI session for chat, image input and WebUI tools.
 - **Strata** — a local [Strata](https://github.com/sss22213/Strata) server through its
   OpenAI-compatible API, with the same native tool calling as Ollama (see below).
 
@@ -536,6 +540,11 @@ your **logged-in credentials**:
 > "unavailable" (Ollama is unaffected). The credentials directory is mounted **read-write**
 > so the CLI can refresh its token. Use `CLAUDE_MODELS` to customize the models in the
 > dropdown (default `sonnet,opus,fable,haiku`) — see [Supported models](#supported-models).
+
+To use the same native Claude Code binary as your Linux host, set
+`CLAUDE_HOST_BIN=/home/youruser/.local/bin/claude` and recreate the backend. This read-only
+mount avoids picking up an older CLI from a cached Docker layer. An explicit `CLAUDE_BIN`
+inside the container takes precedence.
 
 ### Enabling Claude CLI (local dev, no Docker)
 
@@ -567,6 +576,37 @@ Then `docker compose up -d --build` and pick **Codex CLI** in the top bar. If Co
 about sandbox/landlock inside the container, set `CODEX_SANDBOX_MODE=bypass` in `.env`
 (the container is already the isolation boundary). **Local dev:** if `codex` is on `PATH`
 and logged in, it's auto-detected — no config needed.
+
+### Gemini
+
+Use the Google account signed in to **Antigravity CLI** (tested with `agy` 1.6.4 on Linux).
+Prompts, conversation context, attached images and tool results go to Google under that account.
+Image generation uses the WebUI's Stable Diffusion tools. No separate API key is required.
+
+1. Run `agy login` on the host if needed. Check that `agy models` lists the models you want.
+2. For Docker, put the two absolute host paths in `.env`. Use `command -v agy` to locate the
+   Linux binary. For local development, the defaults are `agy` on `PATH` and
+   `~/.gemini/antigravity-cli` with the file-based Google login.
+
+   ```dotenv
+   GEMINI_BIN=/home/youruser/.local/bin/agy
+   GEMINI_CREDS_DIR=/home/youruser/.gemini/antigravity-cli
+   ```
+
+3. Run `docker compose up -d --build` for Docker. Select **Gemini (agy)** in chat, Comic Studio,
+   Image Story or Workflows. Choose a model and set its reasoning level in **Settings**.
+
+Compose mounts both paths read-only. The backend starts `agy acp` with a temporary home and
+workspace for each request. Only the two file-based OAuth login entries are linked into that
+home. The CLI runs with `--sandbox` and default customizations disabled. The backend grants
+one-time ACP approval only to calls to the current WebUI MCP server. It declines other
+permission requests. If Gemini is disabled, check both mounts and sign in again on the host.
+A desktop keyring without the CLI login files cannot be used by this container.
+
+The CLI also handles conversation summaries and skill routing. In chat, the context meter
+uses the capacity reported by the CLI. `GEMINI_CONTEXT_LENGTH` is the estimate used before
+the first usage update (default 1,048,576). The idle timeout is `GEMINI_TIMEOUT` seconds
+(default 300), with a minimum of 1200 seconds while tools are attached.
 
 ### Strata
 
@@ -605,7 +645,7 @@ as Ollama**: `generate_image` / `edit_image`, web search, skill tools and the no
 **Claude CLI.** The dropdown shows whatever `CLAUDE_MODELS` contains (default
 `sonnet,opus,fable,haiku`). Aliases are resolved by the installed Claude Code CLI to the
 newest model of that family, so they never go stale; full IDs pin a specific version. The
-table reflects Claude Code 2.1.325 (catalog read from the binary on 2026-11-15):
+table reflects Claude Code 2.1.332 (catalog read from the binary on 2026-12-25):
 
 | Entry in `CLAUDE_MODELS` | Resolves to | Context | Reasoning effort |
 |---|---|---|---|
@@ -622,7 +662,7 @@ Full IDs accepted as well:
 | `claude-fable-5-1`, `claude-fable-5`, `claude-opus-5`, `claude-opus-4-8`, `claude-sonnet-5` | 1M | low · medium · high · xhigh · max (default high) |
 | `claude-opus-4-7` | 1M | low · medium · high · xhigh · max (default xhigh) |
 | `claude-opus-4-6`, `claude-sonnet-4-6` | 200K | low · medium · high · max (no xhigh) |
-| `claude-haiku-4-5`, `claude-opus-4-5`, `claude-sonnet-4-5` | 200K | — |
+| `claude-haiku-4-5`, `claude-opus-4-5` | 200K | — |
 
 Fable / Opus 5.5 / Opus 5 / Opus 4.7+ / Sonnet 5 and 5.5 / Haiku 5.5 use a native 1M window; the
 200K models accept a `[1m]` suffix (e.g. `claude-sonnet-4-6[1m]`, `claude-opus-4-6[1m]`,
@@ -631,31 +671,44 @@ next to each entry (e.g. `opus · Opus 5.5`); set `CLAUDE_CONTEXT_LENGTH` to for
 size for every Claude model. The effort selector in ⚙️ Settings only offers the levels the
 selected model declares, and `--effort` is not sent for models that do not support it.
 `claude-mythos-5-2` / `claude-mythos-5-1` / `claude-mythos-5` are in the CLI catalog too but
-only for approved organizations, so they are not in the default list. `claude-sonnet-4-5` is
-marked deprecated in the CLI (retiring 2026-11-30); pick `sonnet` or `claude-sonnet-4-6` instead.
+only for approved organizations, so they are not in the default list.
 
 **Codex CLI.** The dropdown is built from `~/.codex/models_cache.json` — the models your
 account can actually use — so it updates whenever the `codex` CLI refreshes its catalog
 (run `codex debug models` or any `codex` session on the host; Docker sees the mounted
 cache). Hidden / non-chat entries (`gpt-reserve`, `codex-auto-review`) are filtered out.
-Catalog as of 2026-11-15 (codex 0.169.0; `gpt-6.1-sol` and `gpt-6.1-terra` are new,
-`gpt-5.5` is no longer offered):
+Catalog on 2026-12-25 (codex 0.179.0)
 
 | Model | Reasoning effort | Context |
 |---|---|---|
-| `gpt-6.1-sol` | low · medium · high · xhigh · max · ultra (default low) | 500K |
-| `gpt-6-astra` | low · medium · high · xhigh · max · ultra (default low) | 272K |
+| `gpt-6.3-astra` | low · medium · high · xhigh · max · ultra · persistent (default medium) | 272K |
+| `gpt-6.2-astra` | low · medium · high · xhigh · max · ultra (default low) | 272K |
+| `gpt-6.2-sol` | low · medium · high · xhigh · max · ultra (default low) | 500K |
 | `gpt-6.1-terra` | low · medium · high · xhigh · max · ultra (default low) | 500K |
+| `gpt-6.1-sol` | low · medium · high · xhigh · max · ultra (default low) | 500K |
+| `gpt-6-astra` | low · medium · high · xhigh · max · ultra (default medium) | 272K |
 | `gpt-6-sol` | low · medium · high · xhigh · max · ultra (default medium) | 272K |
 | `gpt-6-luna` | low · medium · high · xhigh · max (default medium) | 272K |
-| `gpt-5.6-sol` | low · medium · high · xhigh · max · ultra (default low) | 272K |
-| `gpt-5.6-terra` | low · medium · high · xhigh · max · ultra (default medium) | 272K |
 | `gpt-5.6-luna` | low · medium · high · xhigh · max (default medium) | 272K |
 
-The effort selector in ⚙️ Settings only offers the levels the selected model declares. Set
-`CODEX_MODELS=gpt-6-astra,gpt-6-luna` to pin the dropdown; the same list above is the built-in
-fallback when no cache exists yet. That fallback knows no per-model efforts or context sizes, so
-every model in it uses `CODEX_CONTEXT_LENGTH` (default 272000).
+Set `CODEX_MODELS=gpt-6.3-astra,gpt-6.2-sol` to pin the dropdown. Without an account cache,
+the built-in catalog above supplies the labels, effort levels and context sizes.
+Unknown IDs use `CODEX_CONTEXT_LENGTH` (default 272000).
+
+**Gemini (agy).** The model picker groups the effort variants returned by `agy models`.
+The backend caches the list for five minutes. Request `/api/models?engine=gemini&refresh=true`
+to force a refresh. If discovery fails it uses the last list or the snapshot below, taken on
+2026-12-25. Each new session checks the selected model against the account before sending
+the prompt. To limit the picker, set `GEMINI_MODELS=gemini-4-neon,gemini-4-carbon` in `.env`.
+
+| Model ID | Model | Reasoning effort |
+|---|---|---|
+| `gemini-4-neon` | Neon | low · medium · high · xhigh |
+| `gemini-4-carbon` | Carbon | low · medium · high |
+| `gemini-helium` | Helium | low · medium · high · xhigh |
+| `gemini-4-hydrogen` | Hydrogen | low · medium · high · xhigh |
+| `gemini-pro-orchestrator-neon` | Orchestrator (Neon) | — |
+| `gemini-pro-orchestrator` | Orchestrator (Carbon) | — |
 
 ## Replies keep running
 
@@ -716,7 +769,7 @@ Every tool call goes through MCP (Model Context Protocol):
   sources and skill cards to the chat while the model only gets the result (and, for vision models,
   the generated or edited image). Servers that cannot be reached are skipped for 20 seconds, so
   `tools="auto"` does not wait for a service that is off.
-- **Claude CLI and Codex use MCP natively**: for each conversation (and each workflow call with
+- **Claude CLI, Codex and Gemini use MCP natively**: for each conversation (and each workflow call with
   tools) the gateway opens a one-time endpoint `http://127.0.0.1:<port>/mcp/session/<token>` and
   the CLI is started with it; the CLI runs its own tool loop against the gateway while the chat
   shows progress and images live. The endpoint closes when the reply ends. `MCP_GATEWAY_URL`
@@ -749,7 +802,7 @@ check also keeps them), Ollama / Strata also get a `load_skill` tool for a skill
 each reply shows a "Skills: …" badge. Meant for local models that lose rules in a long prompt.
 Skills dropped into the folder
 while the app is running appear after **Rescan** in that dialog (no restart or reload needed). Skills work on every engine
-(Ollama / Claude CLI / Codex CLI / Strata) because they are injected into the system prompt, and a
+(Ollama / Claude CLI / Codex CLI / Gemini / Strata) because they are injected into the system prompt, and a
 runtime-adapter note maps a skill's assumed `image_gen` to the app's A1111 generation.
 Several skills can be enabled at once: their instructions are injected together (each gets a
 share of the skill length limit when one is set) and their tools are all available. The selection is
@@ -773,7 +826,7 @@ selection's total is estimated in tokens; see [Comic Studio](#features)).
 | Python scripts | `scripts/*.py`, and optionally `tools.json` entries with `"kind": "script"` | A `run_skill_script(script, args[])` function (plus any declared fixed-script tools). Off by default: enable **Allow skills to run scripts** in Settings → Skills. |
 
 Tools are available on every engine through the MCP gateway (Ollama / Strata: native function
-calling; Claude CLI / Codex: native MCP). The chat shows each tool call while it runs.
+calling; Claude CLI / Codex / Gemini via native MCP). The chat shows each tool call while it runs.
 
 **How scripts run.** The backend executes the file with its own Python interpreter (no
 shell, arguments passed as a list), inside a persistent per-skill work folder at
@@ -848,7 +901,7 @@ use — on the app's server. A project is a subfolder of the **workflows folder*
 
 | Function | What it does |
 |---|---|
-| `chat(prompt, *, messages=None, system=None, engine=None, model=None, think=None, images=None, tools=None, skill=None, max_rounds=8, details=False, exclude_tools=None, read_only=False)` | Asks the engine / model selected in the page (or the chat), or the one you name. `images` takes `generate_image` results, `/images/…` URLs, data URLs or base64 — the model looks at them (Claude / Codex always; Ollama / Strata vision models). `tools` / `skill` let it call tools (see *Tool calling* below) |
+| `chat(prompt, *, messages=None, system=None, engine=None, model=None, think=None, images=None, tools=None, skill=None, max_rounds=8, details=False, exclude_tools=None, read_only=False)` | Asks the engine / model selected in the page (or the chat), or the one you name. `images` takes `generate_image` results, `/images/…` URLs, data URLs or base64 — the model looks at them (Claude / Codex / Gemini always; Ollama / Strata vision models). `tools` / `skill` let it call tools (see *Tool calling* below) |
 | `app_tools(names=None, *, skill=None)` | App and skill tools as LangChain tools, for `ToolNode` / `create_react_agent` |
 | `generate_image(prompt, *, negative_prompt, width, height, seed, steps, cfg_scale, checkpoint, modules)` | A1111 txt2img with the app's image settings (Anima modules included); `modules` is a list of file names from Forge's `models/VAE` / `models/text_encoder` (`[]` = automatic, one VAE at most; passing a `checkpoint` without `modules` also switches them to automatic); returns `{"url", "info", "params"}` |
 | `list_checkpoints()` | A1111's checkpoints with their base model: `{"current", "checkpoints": [{"name", "title", "base"}]}` — `base` (Illustrious / NoobAI / Pony / SDXL / SD 1.5 / Flux / Anima …) comes from Civitai Helper's records, else the file name; `name` goes straight into `generate_image(checkpoint=…)` |
@@ -887,7 +940,7 @@ control over checkpoint / seed / steps …; images it makes this way are saved a
 functions. `read_only=True` keeps only tools that just look things up (MCP `readOnlyHint`, web
 search, PNG info, `tools.json` entries with `"read_only": true`; named tools and your functions stay),
 and `exclude_tools=[…]` drops tools by name — for steps that should research but not generate. Ollama / Strata models with tool support use native tool calling (the workflow runs the
-loop); Claude CLI and Codex use native MCP (the CLI runs the loop and calls your Python functions
+loop); Claude CLI, Codex and Gemini use native MCP (the CLI runs the loop and calls your Python functions
 back in the workflow through the gateway). Ollama models without tool support fall back to the
 `[[CALL]]` marker protocol. Identical repeated calls are not run twice. The LangGraph way works
 as well:
@@ -1125,6 +1178,7 @@ Frontend (React/Vite)  ──/api proxy──▶  Backend (FastAPI)
                                          ├─▶ Ollama      /api/chat (stream + tools + vision)
                                          ├─▶ Claude CLI  claude -p (stream-json subprocess)
                                          ├─▶ Codex CLI   codex exec --json (subprocess)
+                                         ├─▶ Gemini      agy acp (stdio with session-specific MCP)
                                          ├─▶ Strata      /v1/chat/completions (stream + tools, Bearer key)
                                          ├─▶ A1111       /sdapi/v1/{txt2img,img2img,progress,png-info}
                                          ├─▶ MCP tools   Forge /mcp, Civitai Helper /civitai-helper/mcp,
@@ -1136,7 +1190,7 @@ Images are saved to backend/data/images/ and served by the backend at /images/
 
 **Agentic loop** (`backend/chat.py`): stream the engine → detect `tool_calls`
 (`generate_image`=txt2img / `edit_image`=img2img, called through the MCP gateway; on Claude /
-Codex the CLI calls the gateway itself) → poll progress while generating → feed the result back → the model
+Codex / Gemini the CLI calls the gateway itself) → poll progress while generating → feed the result back → the model
 continues its text reply, all pushed to the frontend over SSE. With an attached image,
 the last user message's image is used as the img2img init image; non-vision models have
 their `images` stripped automatically.
@@ -1161,12 +1215,13 @@ that paragraph; older messages without `at` show their images at the end as befo
 |------|-------------|
 | `backend/main.py` | FastAPI routes, SSE, static images, engine selection |
 | `backend/errors.py` | turns httpx/engine exceptions into readable error messages (which host timed out, HTTP status + body) |
-| `backend/chat.py` | agentic tool loop (no round cap; stuck detection; "draw the scene you just wrote" and "you said it was done but called no tool" reminders; numbered conversation images for tools that pick images); Claude / Codex runs with the MCP gateway attached, merging the CLI stream with the gateway's UI events |
+| `backend/chat.py` | agentic tool loop (no round cap; stuck detection; "draw the scene you just wrote" and "you said it was done but called no tool" reminders; numbered conversation images for tools that pick images); Claude / Codex / Gemini run with the MCP gateway attached, merging the CLI stream with the gateway's UI events |
 | `backend/tools.py` | tool schemas: `generate_image` / `edit_image` / `read_png_info` / `web_search` / `fetch_url`; model-written tags are de-duplicated (no count or length cap) |
 | `backend/chat_runs.py` | Chat replies as background jobs: one per conversation, builds and saves the reply from its events, lets pages attach (current content, then live events), stop, time limit |
 | `backend/ollama_client.py` | Ollama engine (chat stream, models, capabilities, context length, per-model reasoning effort levels read from the chat template, thinking switch with automatic no-thinking retry + user notices, unload / reload a model with the chat's `num_ctx`) |
 | `backend/ollama_warm.py` | Lookup-table models (Qwen4): finds the `token_embd` tensors in the GGUF header, estimates whether they are in the page cache, and reads them into memory before the chat is sent to Ollama |
 | `backend/claude_client.py` | Claude CLI engine (subprocess `claude -p` stream-json; tools via native MCP: `--mcp-config` with the gateway session) |
+| `backend/gemini_client.py` | Gemini via Antigravity CLI (`agy models` and `agy acp`), with image input, streamed responses and per-session MCP |
 | `backend/codex_client.py` | OpenAI Codex CLI engine (subprocess `codex exec --json`; chat + vision via `-i`; tools via native MCP, built-in tools off) |
 | `backend/comics_store.py` | Comic projects + storyboard versions persisted in SQLite (`DATA_DIR/comics.db`) for the Comic Studio library |
 | `backend/comic.py` | Comic Studio LLM steps: character keywords → features / outfit / example pose / example scene; premise + cast → story; story → panels (story beat, scene tags, each character's pose and changed outfit / features, English sentences for Anima, expression, dialogue, caption) as strict JSON; per-panel picture check with a vision model (describe, compare with the beat, suggest a tag fix); the comic's skills plus a Comic Studio adapter note; lenient JSON parsing with retries; per-panel tag regeneration; character-name matching |
@@ -1213,7 +1268,7 @@ that paragraph; older messages without `at` show their images at the end as befo
 
 Copy `.env.example` and override via environment variables (addresses incl. the optional
 `SDCPP_URL`, `MMD_URL` and `STRATA_URL`, the MCP tokens, default model,
-timeouts (including the reply limit `CHAT_RUN_TIMEOUT`), Claude / Codex credentials and model lists (`CLAUDE_MODELS`, `CODEX_MODELS`),
+timeouts (including the reply limit `CHAT_RUN_TIMEOUT`), Claude / Codex / Gemini credentials and model lists (`CLAUDE_MODELS`, `CODEX_MODELS`, `GEMINI_MODELS`),
 prompt-history folder, skills folder and script settings `SKILLS_DIR` / `SKILL_MAX_CHARS` /
 `SKILL_SCRIPT_ENV` / `SKILL_SCRIPT_TIMEOUT`, LangGraph folders and limits `LANGGRAPH_DIR` /
 `LANGGRAPH_ENV_DIR` / `LANGGRAPH_RUNS_DIR` / `LANGGRAPH_WORK_DIR` / `LANGGRAPH_RUN_TIMEOUT` /
@@ -1258,8 +1313,7 @@ networks:
   `override_settings` and restored after generation.
 - Some models don't support tools; when selected, the tool toggles disable automatically
   and plain chat (or `/image`) still works.
-- On the CLI engines (Claude and Codex), the web-search tools are not available — they are
-  only wired to the Ollama engine.
+- On Claude, Codex and Gemini, enabling web search exposes the WebUI search tools through MCP.
 
 ## Development
 

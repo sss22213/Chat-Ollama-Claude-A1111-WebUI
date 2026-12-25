@@ -25,8 +25,7 @@ from typing import Any, AsyncIterator
 
 import a1111_client
 import chat as chat_mod
-import claude_client
-import codex_client
+from cli_clients import CLI_CLIENTS
 import langgraph_history as history
 import langgraph_store as store
 import ollama_client
@@ -42,7 +41,7 @@ from errors import describe
 log = logging.getLogger(__name__)
 
 RUNTIME_DIR = Path(__file__).parent / "langgraph_runtime"
-ENGINES = ("ollama", "claude_cli", "codex", "strata")
+ENGINES = ("ollama", *CLI_CLIENTS, "strata")
 _LINE_LIMIT = 64 * 1024 * 1024  # 最終輸出可能很大
 INPUT_TIMEOUT = 12 * 3600  # interrupt 最多等人回覆多久
 PING_EVERY = 20  # 等回覆時多久送一次 ping，免得閒置的 SSE 被 proxy 切斷
@@ -216,7 +215,7 @@ def _image_b64(src: str, max_side: int = 1024) -> str:
 
 
 async def _vision_ok(engine: str, model: str) -> bool:
-    if engine in ("claude_cli", "codex"):
+    if engine in CLI_CLIENTS:
         return True
     llm = strata_client if engine == "strata" else ollama_client
     with contextlib.suppress(Exception):
@@ -226,10 +225,9 @@ async def _vision_ok(engine: str, model: str) -> bool:
 
 async def llm_once(engine: str, model: str, messages: list[dict[str, Any]], system: str | None,
                    *, num_ctx: int | None, think: bool | None, effort: str | None) -> str:
-    if engine == "claude_cli":
-        return await claude_client.chat_once(model, messages, system or "")
-    if engine == "codex":
-        return await codex_client.chat_once(model, messages, system or "")
+    if engine in CLI_CLIENTS:
+        kwargs = {"effort": effort} if engine == "gemini" else {}
+        return await CLI_CLIENTS[engine].chat_once(model, messages, system or "", **kwargs)
     if engine == "strata":
         return await strata_client.chat_once(model, messages, system, think=think, effort=effort)
     convo = ([{"role": "system", "content": system}] if system else []) + messages
@@ -239,7 +237,7 @@ async def llm_once(engine: str, model: str, messages: list[dict[str, Any]], syst
 # ---------------- 工具呼叫（webui_app.chat 的 tools / skill） ----------------
 # Ollama / Strata：工作流端（webui_app.chat）跑「LLM ↔ 工具」的迴圈，這裡負責一回合的 LLM（chat_turn，
 # 回文字與要呼叫的工具，不執行）和經 MCP 閘道執行工具（call_tool）。
-# Claude CLI / Codex：chat_agent 掛上 MCP 閘道，CLI 自己呼叫工具（原生 MCP）。只有單回合的 chat_turn
+# Claude CLI / Codex / Gemini：chat_agent 掛上 MCP 閘道，CLI 自己呼叫工具（原生 MCP）。只有單回合的 chat_turn
 # （LangChain 的 bind_tools 要拿回 tool_calls、不能讓 CLI 自己執行）和不支援 tools 的 Ollama 模型
 # 才用 [[CALL]] 文字標記。
 
@@ -350,7 +348,7 @@ def _native(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _flat(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """→ 只有 user / assistant 的對話（Claude CLI / Codex、不支援 tools 的模型）：
+    """→ 只有 user / assistant 的對話（Claude CLI / Codex / Gemini、不支援 tools 的模型）：
     工具呼叫寫回 [[CALL]] 標記，工具結果變成下一則 user 訊息（跟聊天一樣）。"""
     out: list[dict[str, Any]] = []
     results: list[str] = []
@@ -465,14 +463,14 @@ async def chat_turn(args: dict[str, Any], opts: dict[str, Any], node: str, emit:
 
 async def chat_agent(args: dict[str, Any], opts: dict[str, Any], node: str, emit: Any,
                      local_call: Any = None) -> dict[str, Any]:
-    """Claude CLI / Codex 帶工具的對話：掛上 webui 的 MCP 閘道，由 CLI 自己呼叫工具到回答為止。
+    """Claude CLI / Codex / Gemini 帶工具的對話：掛上 webui 的 MCP 閘道，由 CLI 自己呼叫工具到回答為止。
     工具＝點名的 app / 技能工具＋工作流裡的 Python 函式（local_tools，經 local_call 轉回工作流執行）。
     回 {"text", "calls": [{"name", "args"}], "images": [生成的圖網址]}。"""
     import chat as chat_mod
 
     engine, model = _engine_model(args, opts)
-    if engine not in ("claude_cli", "codex"):
-        raise ValueError("chat_agent 只給 Claude CLI / Codex 用")
+    if engine not in CLI_CLIENTS:
+        raise ValueError("chat_agent 只給 Claude CLI / Codex / Gemini 用")
     messages, n_images = await _prepare_messages(engine, model, args.get("messages") or [])
     calls: list[dict[str, Any]] = []
     images: list[str] = []
@@ -498,14 +496,14 @@ async def chat_agent(args: dict[str, Any], opts: dict[str, Any], node: str, emit
 
     ctx.call_local = run_local
     names = [t["function"]["name"] for t in await tool_gateway.schemas(ctx)]
-    system = (_with_skill(args.get("system"), args.get("skill")) or "") + chat_mod._mcp_instructions(names)
+    system = (_with_skill(args.get("system"), args.get("skill")) or "") + chat_mod._mcp_instructions(names, engine)
     think = opts.get("think") if args.get("think") is None else args.get("think")
     token = tool_gateway.open_session(ctx)
     url = tool_gateway.session_url(token)
     await emit({"type": "llm", "node": node, "engine": engine, "model": model, "images": n_images,
                 "tools": len(names)})
     started = time.monotonic()
-    client = claude_client if engine == "claude_cli" else codex_client
+    client = CLI_CLIENTS[engine]
     stream = client.chat_stream(model, _flat(messages), system, think=bool(think), effort=opts.get("effort"),
                                 mcp_url=url)
     text = ""

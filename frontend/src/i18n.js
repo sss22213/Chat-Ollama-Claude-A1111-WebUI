@@ -30,6 +30,7 @@ const dict = {
     emptyTitle: "開始聊天",
     emptyDesc:
       "和本地模型對話，需要圖片時只要說「畫一隻…」，模型會自動呼叫 Stable Diffusion 生成並顯示在這裡。",
+    geminiDesc: "Gemini 會透過已登入的 agy 將對話和圖片傳給 Google。開啟圖片工具後，可以請它用 Stable Diffusion 畫圖。",
     emptyHint: "也可以用 /image 提示詞 直接出圖。",
     composerPlaceholder: "輸入訊息、貼上或附加圖片，或用 /image 提示詞 直接出圖…",
     attachHint: "附加圖片（vision / 重繪）",
@@ -211,7 +212,7 @@ const dict = {
     sendKeyShiftEnter: "Shift + Enter 送出，Enter 換行",
     sendKeyHint: "輸入法選字中按 Enter 不會送出。",
     effortNotSupported: "此模型不支援推理強度",
-    effortPerEngine: "Claude / Codex / Strata / Ollama 各自獨立；切換引擎會顯示該引擎的設定。",
+    effortPerEngine: "Claude / Codex / Gemini / Strata / Ollama 各自獨立；切換引擎會顯示該引擎的設定。",
     effortHint: "越高思考越深、越慢；Codex 設低（low）可明顯加快。",
     effortHintOllama: "Ollama：只列出目前模型支援的等級（從模型的 template 判斷，例如 gpt-oss 有 low / medium / high、qwen3.8 有 low / medium / xhigh、qwen4 有 low / high），需開啟上方「顯示思考過程」；沒有推理強度的模型只有開／關。",
     characters: "角色關鍵字",
@@ -366,6 +367,7 @@ const dict = {
     emptyTitle: "开始聊天",
     emptyDesc:
       "和本地模型对话，需要图片时只要说「画一只…」，模型会自动调用 Stable Diffusion 生成并显示在这里。",
+    geminiDesc: "Gemini 会通过已登录的 agy 将对话和图片发送给 Google。开启图片工具后，可以请它用 Stable Diffusion 画图。",
     emptyHint: "也可以用 /image 提示词 直接出图。",
     composerPlaceholder: "输入消息、粘贴或附加图片，或用 /image 提示词 直接出图…",
     attachHint: "附加图片（vision / 重绘）",
@@ -547,7 +549,7 @@ const dict = {
     sendKeyShiftEnter: "Shift + Enter 发送，Enter 换行",
     sendKeyHint: "输入法选字时按 Enter 不会发送。",
     effortNotSupported: "此模型不支持推理强度",
-    effortPerEngine: "Claude / Codex / Strata / Ollama 各自独立；切换引擎会显示该引擎的设定。",
+    effortPerEngine: "Claude / Codex / Gemini / Strata / Ollama 各自独立；切换引擎会显示该引擎的设定。",
     effortHint: "越高思考越深、越慢；Codex 设低（low）可明显加快。",
     effortHintOllama: "Ollama：只列出当前模型支持的等级（从模型的 template 判断，例如 gpt-oss 有 low / medium / high、qwen3.8 有 low / medium / xhigh、qwen4 有 low / high），需开启上方「显示思考过程」；没有推理强度的模型只有开／关。",
     characters: "角色关键字",
@@ -702,6 +704,7 @@ const dict = {
     emptyTitle: "Start chatting",
     emptyDesc:
       'Talk to a local model. When you want a picture, just say "draw a…" and the model will call Stable Diffusion and show it here.',
+    geminiDesc: "Gemini sends your conversation and images to Google through your signed-in agy CLI. Enable image tools to draw with Stable Diffusion.",
     emptyHint: "You can also use /image <prompt> to generate directly.",
     composerPlaceholder:
       "Type a message, paste or attach an image, or use /image <prompt> to draw…",
@@ -889,7 +892,7 @@ const dict = {
     sendKeyShiftEnter: "Shift + Enter sends, Enter inserts a newline",
     sendKeyHint: "Enter never sends while an IME is composing.",
     effortNotSupported: "Not supported by this model",
-    effortPerEngine: "Claude / Codex / Strata / Ollama each kept separately; switching engine shows that engine's setting.",
+    effortPerEngine: "Claude / Codex / Gemini / Strata / Ollama each kept separately; switching engine shows that engine's setting.",
     effortHint: "Higher = deeper thinking but slower; set Codex lower (low) to speed it up noticeably.",
     effortHintOllama: "Ollama: only the levels the selected model supports are listed (read from its template, e.g. gpt-oss low / medium / high, qwen3.8 low / medium / xhigh, qwen4 low / high); needs \"Show reasoning\" above on. Models without reasoning effort are on/off only.",
     characters: "Characters",
@@ -1044,6 +1047,7 @@ const dict = {
     emptyTitle: "チャットを始める",
     emptyDesc:
       "ローカルモデルと会話できます。画像が欲しいときは「〜を描いて」と言えば、モデルが Stable Diffusion を呼び出してここに表示します。",
+    geminiDesc: "Gemini はログイン済みの agy を通じて会話と画像を Google に送信します。画像ツールをオンにすると、Stable Diffusion で画像を生成できます。",
     emptyHint: "/image プロンプト で直接生成することもできます。",
     composerPlaceholder:
       "メッセージを入力、画像を貼り付け/添付、または /image プロンプト で直接生成…",
@@ -1224,7 +1228,7 @@ const dict = {
     pickerTitleHistory: "履歴データフォルダを選択",
     effortNotSupported: "このモデルは推論強度に対応していません",
     effortLabel: "推論強度 (effort)",
-    effortPerEngine: "Claude / Codex / Strata / Ollama はそれぞれ独立。エンジンを切り替えるとそのエンジンの設定が表示されます。",
+    effortPerEngine: "Claude / Codex / Gemini / Strata / Ollama はそれぞれ独立。エンジンを切り替えるとそのエンジンの設定が表示されます。",
     effortHint: "高いほど深く考えるが遅くなる。Codex は低く（low）すると大幅に速くなる。",
     effortHintOllama: "Ollama：選択中のモデルが対応するレベルだけを表示（モデルの template から判定。例：gpt-oss は low / medium / high、qwen3.8 は low / medium / xhigh、qwen4 は low / high）。上の「思考プロセスを表示」をオンに。推論強度のないモデルはオン/オフのみ。",
     characters: "キャラクター",
@@ -1379,6 +1383,7 @@ const dict = {
     emptyTitle: "대화 시작",
     emptyDesc:
       '로컬 모델과 대화하세요. 이미지가 필요하면 "~를 그려줘"라고 말하면 모델이 Stable Diffusion을 호출해 여기에 표시합니다.',
+    geminiDesc: "Gemini는 로그인한 agy를 통해 대화와 이미지를 Google에 보냅니다. 이미지 도구를 켜면 Stable Diffusion으로 그림을 그릴 수 있습니다.",
     emptyHint: "/image 프롬프트 로 바로 생성할 수도 있습니다.",
     composerPlaceholder:
       "메시지 입력, 이미지 붙여넣기/첨부, 또는 /image 프롬프트 로 바로 생성…",
@@ -1558,7 +1563,7 @@ const dict = {
     pickerTitleHistory: "기록 데이터 폴더 선택",
     effortNotSupported: "이 모델은 추론 강도를 지원하지 않습니다",
     effortLabel: "추론 강도 (effort)",
-    effortPerEngine: "Claude / Codex / Strata / Ollama 각각 독립. 엔진을 전환하면 해당 엔진의 설정이 표시됩니다.",
+    effortPerEngine: "Claude / Codex / Gemini / Strata / Ollama 각각 독립. 엔진을 전환하면 해당 엔진의 설정이 표시됩니다.",
     effortHint: "높을수록 더 깊게 생각하지만 느려짐. Codex는 낮추면(low) 눈에 띄게 빨라짐.",
     effortHintOllama: "Ollama: 선택한 모델이 지원하는 레벨만 표시 (모델 template에서 판단, 예: gpt-oss는 low / medium / high, qwen3.8은 low / medium / xhigh, qwen4는 low / high). 위의 '사고 과정 표시'를 켜야 함. 추론 강도가 없는 모델은 켜기/끄기만.",
     characters: "캐릭터",

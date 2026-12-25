@@ -25,8 +25,7 @@ import re
 from typing import Any
 
 import a1111_client
-import claude_client
-import codex_client
+from cli_clients import CLI_CLIENTS
 import ollama_client
 import skills_store
 import strata_client
@@ -459,14 +458,12 @@ async def ask(
     num_ctx: int | None = None,
     think: bool | None = None,
 ) -> str:
-    """呼叫所選引擎的非串流聊天；圖片放在 user 訊息的 images（三個 client 都認得）。"""
+    """呼叫所選引擎的非串流聊天；圖片放在 user 訊息的 images。"""
     msg: dict[str, Any] = {"role": "user", "content": user}
     if images:
         msg["images"] = images
-    if engine == "claude_cli":
-        return await claude_client.chat_once(model, [msg], system)
-    if engine == "codex":
-        return await codex_client.chat_once(model, [msg], system)
+    if engine in CLI_CLIENTS:
+        return await CLI_CLIENTS[engine].chat_once(model, [msg], system)
     if engine == "strata":
         return await strata_client.chat_once(model, [msg], system, think=think)
     messages = [{"role": "system", "content": system}, msg]
@@ -970,7 +967,7 @@ async def write_story(
 # ---------------- 每格出圖後看圖檢查 ----------------
 
 async def _can_see(engine: str, model: str) -> bool:
-    if engine in ("claude_cli", "codex"):
+    if engine in CLI_CLIENTS:
         return True
     llm = strata_client if engine == "strata" else ollama_client
     try:

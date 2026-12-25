@@ -1,10 +1,10 @@
-"""Claude Code CLI 引擎：把本地已登入的 `claude` 當成 AI 引擎（與 ollama 二選一）。
+"""Claude Code CLI 引擎：把本地已登入的 `claude` 當成 AI 引擎。
 
 透過 `claude -p --input-format stream-json --output-format stream-json` 子行程串接：
 - 用 stream-json 餵入一則 user 訊息（可含 base64 圖片 → vision）。
 - 解析輸出的 stream_event（content_block_delta）取得逐字串流與 thinking。
 - 一律 `--tools ""` 關閉內建工具，claude 不會碰到後端檔案系統；
-  生圖改由 chat.py 的「指令解析」（directive）觸發 A1111。
+  生圖、搜尋與技能工具由 chat.py 掛上這次對話的 MCP 閘道。
 """
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ _EFFORTS_FULL = ("low", "medium", "high", "xhigh", "max")  # Claude 5 系列、O
 _EFFORTS_NO_XHIGH = ("low", "medium", "high", "max")  # Opus 4.6 / Sonnet 4.6
 _NO_EFFORT: tuple[str, ...] = ()  # Haiku 4.5 與更舊的模型：CLI 不接受 --effort
 
-# Claude Code CLI（2.1.325，2026-11-15 從執行檔目錄比對）內建模型目錄：
+# Claude Code CLI（2.1.332，2026-12-25 從執行檔目錄比對）內建模型目錄：
 # 名稱 → (顯示名稱, context 視窗, 支援的推理強度)。
 # 別名由 CLI 解析成該系列最新版；也可直接填完整 ID。
 # Fable / Opus 5.5 / Opus 5 / Opus 4.7+ / Sonnet 5、5.5 / Haiku 5.5 原生 1M；
@@ -65,7 +65,7 @@ MODEL_CATALOG: dict[str, tuple[str, int, tuple[str, ...]]] = {
     "claude-sonnet-5-5": ("Sonnet 5.5", _1M, _EFFORTS_FULL),
     "claude-sonnet-5": ("Sonnet 5", _1M, _EFFORTS_FULL),
     "claude-sonnet-4-6": ("Sonnet 4.6", _200K, _EFFORTS_NO_XHIGH),
-    # CLI 標為 deprecated，2026-11-30 淘汰；之後請改用 sonnet 或 claude-sonnet-4-6
+    # 保留舊設定的能力資訊；新設定建議用 sonnet 或 claude-sonnet-4-6
     "claude-sonnet-4-5": ("Sonnet 4.5", _200K, _NO_EFFORT),
     "claude-haiku-5-5": ("Haiku 5.5", _1M, _EFFORTS_FULL),
     "claude-haiku-4-5": ("Haiku 4.5", _200K, _NO_EFFORT),
@@ -114,7 +114,7 @@ def context_length_for(model: str) -> int:
 
 
 def list_models() -> list[dict[str, Any]]:
-    """Claude 可選模型（CLAUDE_MODELS）。vision/tools 都標 True（tools 走 directive）。"""
+    """Claude 可選模型（CLAUDE_MODELS）。vision/tools 都標 True（tools 走 MCP）。"""
     out = []
     for m in CLAUDE_MODELS:
         label, _ = model_info(m)

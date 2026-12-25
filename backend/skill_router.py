@@ -18,6 +18,7 @@ import re
 from typing import Any
 
 import skills_store
+from cli_clients import CLI_CLIENTS
 
 log = logging.getLogger("webui")
 
@@ -139,12 +140,8 @@ async def _ask(engine: str, model: str, system: str, user: str, num_ctx: int | N
     """跟聊天同一個引擎 / 模型，不思考（判斷只要回一行 JSON）。
     Ollama 帶跟聊天一樣的 num_ctx，不然 Ollama 會為了不同的 context 重載模型。"""
     msg = {"role": "user", "content": user}
-    if engine == "claude_cli":
-        import claude_client
-        return await claude_client.chat_once(model, [msg], system)
-    if engine == "codex":
-        import codex_client
-        return await codex_client.chat_once(model, [msg], system)
+    if engine in CLI_CLIENTS:
+        return await CLI_CLIENTS[engine].chat_once(model, [msg], system)
     if engine == "strata":
         import strata_client
         return await strata_client.chat_once(model, [msg], system, think=False)

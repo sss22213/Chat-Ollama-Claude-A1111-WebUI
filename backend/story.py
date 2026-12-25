@@ -3,7 +3,7 @@
 與漫畫工作室分開的入口，但漫畫模式的輸出沿用 comic.py 的分鏡格式
 （prompt / expression / characters / dialogue / caption），再加上從圖片推得的
 角色卡（name + 外觀 danbooru tag）、標題、劇情大綱與畫風，前端可一鍵送進
-漫畫工作室出圖。三個引擎都走各自的 chat_once（vision 由 messages 的 images 帶入）。
+漫畫工作室出圖。各引擎都走自己的 chat_once（vision 由 messages 的 images 帶入）。
 
 「圖片分鏡」模式改用兩段式（逐張描述 → 統一寫故事），因為一次送多張圖時
 模型會把相鄰圖片混在一起、格數對不上；一次一張就不可能對錯格。

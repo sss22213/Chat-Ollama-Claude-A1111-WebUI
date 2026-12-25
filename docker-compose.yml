@@ -28,15 +28,21 @@ services:
       HTTP_TIMEOUT: ${HTTP_TIMEOUT:-600}
       # 一則回覆最多跑幾秒（回覆在後端跑，關掉網頁也會跑完；這是防止失控的上限）
       CHAT_RUN_TIMEOUT: ${CHAT_RUN_TIMEOUT:-7200}
-      # Claude CLI 引擎（與 ollama 二選一）。binary 已裝在映像內；
-      # 可選模型別名與 claude 路徑可覆寫。
-      CLAUDE_BIN: ${CLAUDE_BIN:-claude}
+      # 預設用映像裡的 Claude。Linux 主機可選用已安裝的版本，避免 build 快取沿用舊的 CLI。
+      CLAUDE_BIN: ${CLAUDE_BIN:-${CLAUDE_HOST_BIN:+/opt/claude-host}}
+      CLAUDE_CONTEXT_LENGTH: ${CLAUDE_CONTEXT_LENGTH:-0}
       CLAUDE_MODELS: ${CLAUDE_MODELS:-sonnet,opus,fable,haiku}
       # OpenAI Codex CLI 引擎。binary 與認證由下方掛載的 ~/.codex 提供（static 可跨發行版）。
       # 容器內若沙箱建立失敗（landlock 不可用）可改成 bypass。
       CODEX_SANDBOX_MODE: ${CODEX_SANDBOX_MODE:-read-only}
       # 固定 codex 下拉模型（空＝自動讀掛載進來的 ~/.codex/models_cache.json）
       CODEX_MODELS: ${CODEX_MODELS:-}
+      CODEX_CONTEXT_LENGTH: ${CODEX_CONTEXT_LENGTH:-272000}
+      # Gemini 使用主機已登入的 Antigravity CLI。主機路徑只用於下方掛載。
+      GEMINI_CREDS_DIR: /opt/agy-credentials
+      GEMINI_MODELS: ${GEMINI_MODELS:-}
+      GEMINI_TIMEOUT: ${GEMINI_TIMEOUT:-300}
+      GEMINI_CONTEXT_LENGTH: ${GEMINI_CONTEXT_LENGTH:-1048576}
       # 提示詞歷史：容器內固定讀此掛載點；實際主機目錄由下方 volume 的 PROMPT_HISTORY_DIR 決定。
       PROMPT_HISTORY_DIR: /data/prompt-history
       # Ollama 的模型檔（查表型模型的預讀）：容器內固定讀此掛載點；主機目錄由下方 volume 的 OLLAMA_MODELS_DIR 決定。
@@ -73,9 +79,13 @@ services:
       # 在 .env 設 CLAUDE_CREDS_DIR=/home/<你>/.claude 啟用；未設則掛空目錄、
       # claude 引擎顯示為不可用（不影響 ollama）。sudo 執行時請用「絕對路徑」。
       - ${CLAUDE_CREDS_DIR:-./backend/.claude-empty}:/root/.claude
+      - ${CLAUDE_HOST_BIN:-./backend/.claude-empty}:/opt/claude-host:ro
       # Codex CLI：把主機「已登入」的 ~/.codex 掛進容器（含 static binary + auth + 模型快取，rw）。
       # 在 .env 設 CODEX_CREDS_DIR=/home/<你>/.codex 啟用；未設則掛空目錄、codex 顯示為不可用。
       - ${CODEX_CREDS_DIR:-./backend/.codex-empty}:/root/.codex
+      # agy 與登入資料唯讀掛載。每次請求的設定、工具描述與對話紀錄另寫入暫存目錄。
+      - ${GEMINI_BIN:-./backend/.agy-empty}:/usr/local/bin/agy:ro
+      - ${GEMINI_CREDS_DIR:-./backend/.gemini-empty}:/opt/agy-credentials:ro
       # 提示詞歷史：唯讀掛載 sd-webui-prompt-history 擴充的 data 目錄（data.json + <id>.jpg）。
       # 在 .env 設 PROMPT_HISTORY_DIR=/home/<你>/.../extensions/sd-webui-prompt-history/data 啟用；
       # 未設則掛空目錄、頂欄不顯示「歷史」按鈕。用「絕對路徑」。

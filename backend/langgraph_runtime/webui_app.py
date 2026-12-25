@@ -48,7 +48,7 @@ _job: dict[str, Any] = {}
 _closed = False
 _resumes: queue.Queue[Any] = queue.Queue()  # 工作流頁面送回來的 interrupt 回覆
 _CLOSED = object()
-# Claude CLI / Codex 原生 MCP 的對話進行中：{agent id: {"tools": {名稱: 函式}, "node": 節點}}——
+# Claude CLI / Codex / Gemini 原生 MCP 的對話進行中：{agent id: {"tools": {名稱: 函式}, "node": 節點}}——
 # CLI 經閘道呼叫工作流裡的 Python 函式時，後端送 local_tool 過來，由這裡執行
 _agents: dict[str, dict[str, Any]] = {}
 # 專案 env 的值（≥6 字，由長到短）：這裡要截短的文字先遮掉它們再截，秘密跨在截斷處也不留前後幾個字。
@@ -285,8 +285,8 @@ def _schema_of(tool: Any) -> dict[str, Any]:
 
 
 def _cli_engine(engine: str | None) -> bool:
-    """Claude CLI / Codex：帶工具時走原生 MCP（CLI 自己呼叫工具），不是一回合一回合交給工作流。"""
-    return (engine or _job.get("engine")) in ("claude_cli", "codex")
+    """Claude CLI / Codex / Gemini：帶工具時走原生 MCP（CLI 自己呼叫工具），不是一回合一回合交給工作流。"""
+    return (engine or _job.get("engine")) in ("claude_cli", "codex", "gemini")
 
 
 def _tool_list(tools: Any) -> tuple[list[Any], bool]:
@@ -449,7 +449,7 @@ def chat(
         text = str(_call("chat", {"messages": msgs, **base}) or "")
         return {"text": text, "calls": calls, "images": []} if details else text
     if _cli_engine(engine):
-        # Claude CLI / Codex：掛上 webui 的 MCP 閘道，CLI 自己呼叫工具到回答為止；
+        # Claude CLI / Codex / Gemini：掛上 webui 的 MCP 閘道，CLI 自己呼叫工具到回答為止；
         # 工作流裡的函式由閘道轉回來執行（_serve_local）
         aid = f"{threading.get_ident()}-{next(_ids)}"
         _agents[aid] = {"tools": local, "node": _current_node()}

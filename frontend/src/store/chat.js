@@ -89,14 +89,20 @@ const uid = () =>
   (crypto.randomUUID && crypto.randomUUID()) ||
   Math.random().toString(36).slice(2);
 
+// 開舊對話或切換引擎後，實際送出的型號應和畫面顯示的相同。
+export function activeChatModel({ models, settings }, conversation) {
+  const selected = conversation?.model;
+  return models.some((m) => m.name === selected) ? selected : settings.chatModel;
+}
+
 // 推理強度（effort）各引擎獨立記憶；相容舊版（字串）→ 自動轉成各引擎共用該值
-const EFFORT_DEFAULT = { claude_cli: "medium", codex: "medium", ollama: "medium", strata: "medium" };
+const EFFORT_DEFAULT = { claude_cli: "medium", codex: "medium", gemini: "medium", ollama: "medium", strata: "medium" };
 export function normEffort(e) {
   if (e && typeof e === "object") return { ...EFFORT_DEFAULT, ...e };
   const v = typeof e === "string" && e ? e : "medium";
   return { ...EFFORT_DEFAULT, claude_cli: v, codex: v, ollama: v };
 }
-// 引擎 → effort 的鍵（codex/claude_cli/strata 用引擎名；ollama 共用一個，能選哪些依模型 template）
+// 引擎 → effort 的鍵（codex/claude_cli/gemini/strata 用引擎名；ollama 共用一個，能選哪些依模型 template）
 export const effortKeyFor = (engine) => (engine === "ollama" ? "ollama" : engine);
 
 // 把一張圖的參數整理成 A1111 風格 geninfo 文字（info 缺時的後備）
@@ -255,7 +261,7 @@ export const useChat = create(
       currentId: null,
       settings: {
         chatModel: "",
-        engine: "ollama", // ollama | claude_cli
+        engine: "ollama", // ollama | claude_cli | codex | gemini | strata
         toolsEnabled: true,
         webEnabled: false,
         sendGenInfo: true, // 把最近一張生成圖的參數（PNG info）提供給模型
@@ -278,7 +284,7 @@ export const useChat = create(
       sdModels: [],
       forgeModules: [], // Forge 的 VAE / 文字編碼器清單 [{name, kind}]
       samplers: [],
-      engines: { ollama: true, claude_cli: false, codex: false, strata: false },
+      engines: { ollama: true, claude_cli: false, codex: false, gemini: false, strata: false },
       features: { promptHistory: false }, // 後端可用的選用功能（依掛載/設定而定）
       skills: [], // 後端掃到的技能清單 [{slug,name,description,...}]
       health: { ollama: true, a1111: true },
@@ -363,7 +369,7 @@ export const useChat = create(
             set({ settings: { ...get().settings, chatModel: pref } });
           }
         };
-        // 先用記住的引擎抓；引擎檢查回來發現它不能用（claude/codex 未掛載、Strata 沒開）→ 退回 ollama 再抓
+        // 先用記住的引擎抓；引擎檢查回來發現它不能用（CLI 未掛載、Strata 沒開）→ 退回 ollama 再抓
         const savedEngine = get().settings.engine || "ollama";
         const jobs = [
           loadModels(savedEngine),
@@ -640,14 +646,16 @@ export const useChat = create(
         }
       },
 
-      // 切換 AI 引擎（ollama / claude_cli / codex / strata）：重抓該引擎的模型清單並選預設
+      // 切換 AI 引擎（ollama / claude_cli / codex / gemini / strata）：重抓該引擎的模型清單並選預設
       async setEngine(engine) {
         if (engine === get().settings.engine) return;
         set((st) => ({
-          settings: { ...st.settings, engine },
+          settings: { ...st.settings, engine, chatModel: "" },
+          models: [],
           usage: null,
         }));
         const models = await fetchModels(engine).catch(() => []);
+        if (get().settings.engine !== engine) return;
         const pref =
           models.find((m) => m.supports_tools)?.name || models[0]?.name || "";
         set((st) => ({
@@ -989,7 +997,7 @@ export const useChat = create(
         const convId = convo.id;
 
         const { settings } = get();
-        const model = convo.model || settings.chatModel;
+        const model = activeChatModel(get(), convo);
 
         // /image 手動後備
         if (trimmed.startsWith("/image ")) {
@@ -999,6 +1007,11 @@ export const useChat = create(
         // /workflow 專案:圖 輸入 → 執行 LangGraph 工作流
         if (trimmed === "/workflow" || /^\/workflow\s/.test(trimmed)) {
           await get()._handleSlashWorkflow(trimmed.slice(9).trim());
+          return;
+        }
+
+        if (!model) {
+          set({ composerDraft: trimmed });
           return;
         }
 
@@ -1104,15 +1117,11 @@ export const useChat = create(
         const canTools = get().modelSupportsTools(model);
         const toolsEnabled = settings.toolsEnabled && canTools;
         const webEnabled = settings.webEnabled && canTools;
-        // 取當前引擎自己的 effort；codex / claude 依所選模型能力修正
-        // （例如設定殘留 gpt-6-sol 才有的 ultra、卻換到 gpt-6-luna → 退回 medium，避免 CLI 報錯；
-        // claude-haiku-4-5 宣告空清單＝不支援，後端不會送 --effort）
+        // 切換到不支援原本等級的模型時，沿用設定頁顯示的後備值。
         let effort = normEffort(settings.effort)[effortKeyFor(settings.engine)];
-        if (["codex", "claude_cli", "strata", "ollama"].includes(settings.engine)) {
-          const supported = get().models.find((m) => m.name === model)?.efforts;
-          if (supported?.length && !supported.includes(effort)) {
-            effort = supported.includes("medium") ? "medium" : supported[0];
-          }
+        const supported = get().models.find((m) => m.name === model)?.efforts;
+        if (supported?.length && !supported.includes(effort)) {
+          effort = supported.includes("medium") ? "medium" : supported[0];
         }
 
         get()._followRun(convId, assistantMsg.id, (onEvent, onDone, onError) =>
@@ -1443,7 +1452,8 @@ export const useChat = create(
           (m) => m.role === "user" || m.role === "assistant"
         );
         if (turns.length < 3) return; // 太短不必壓縮
-        const model = convo.model || get().settings.chatModel;
+        const model = activeChatModel(get(), convo);
+        if (!model) return;
         const payload = turns.map((m) => ({ role: m.role, content: m.content }));
 
         set({ compacting: id });

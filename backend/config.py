@@ -62,13 +62,13 @@ HTTP_TIMEOUT = float(os.getenv("HTTP_TIMEOUT", "600"))
 CHAT_RUN_TIMEOUT = float(os.getenv("CHAT_RUN_TIMEOUT", "7200"))
 
 # ---- Claude CLI 引擎 ----
-# 後端可選用本地已登入的 `claude`（Claude Code）CLI 當 AI 引擎（與 ollama 二選一）。
-CLAUDE_BIN = os.getenv("CLAUDE_BIN", "claude")
+# 後端可選用本地已登入的 `claude`（Claude Code）CLI 當 AI 引擎。
+CLAUDE_BIN = os.getenv("CLAUDE_BIN") or "claude"
 # 回覆逾時（秒）
 CLAUDE_TIMEOUT = float(os.getenv("CLAUDE_TIMEOUT", "300"))
 # 額外傳給 claude 的旗標（空白分隔），需要時可加 --effort low 之類。
 CLAUDE_EXTRA_ARGS = os.getenv("CLAUDE_EXTRA_ARGS", "").split()
-# 下拉可選的 Claude 模型。可填別名（由 CLI 解析成該系列最新版，Claude Code 2.1.325：
+# 下拉可選的 Claude 模型。可填別名（由 CLI 解析成該系列最新版，Claude Code 2.1.332：
 # sonnet→Sonnet 5.5、opus→Opus 5.5、fable→Fable 5.2、haiku→Haiku 5.5）或完整 ID
 # （claude-opus-4-8、claude-sonnet-4-6 …）；200K 模型可加 "[1m]" 後綴開 1M 視窗。
 # 各模型的顯示名稱與 context 見 claude_client.MODEL_CATALOG。
@@ -88,23 +88,37 @@ CLAUDE_CONTEXT_LENGTH = int(os.getenv("CLAUDE_CONTEXT_LENGTH", "0"))
 CODEX_BIN = os.getenv("CODEX_BIN", "")  # 空字串=自動解析（PATH 或 ~/.codex/packages）
 CODEX_TIMEOUT = float(os.getenv("CODEX_TIMEOUT", "300"))
 CODEX_EXTRA_ARGS = os.getenv("CODEX_EXTRA_ARGS", "").split()
-# 平常會自動讀 ~/.codex/models_cache.json；這裡只是「cache 也讀不到」時的最終後備
-# （對應 2026-11-15 codex 0.169.0 的模型目錄；空字串視同未設定）。
+# codex debug models（0.179.0，2026-12-25）的可見聊天模型。
+# 快取優先。離線時仍保留每個模型的顯示名稱、context 和最高推理強度。
+CODEX_CATALOG = {
+    "gpt-6.3-astra": ("GPT-6.3-Astra", 272_000, "persistent"),
+    "gpt-6.2-astra": ("GPT-6.2-Astra", 272_000, "ultra"),
+    "gpt-6.2-sol": ("GPT-6.2-Sol", 500_000, "ultra"),
+    "gpt-6.1-terra": ("GPT-6.1 Terra", 500_000, "ultra"),
+    "gpt-6.1-sol": ("GPT-6.1-Sol", 500_000, "ultra"),
+    "gpt-6-astra": ("GPT-6-Astra", 272_000, "ultra"),
+    "gpt-6-sol": ("GPT-6-Sol", 272_000, "ultra"),
+    "gpt-6-luna": ("GPT-6-Luna", 272_000, "max"),
+    "gpt-5.6-luna": ("GPT-5.6-Luna", 272_000, "max"),
+}
 CODEX_MODELS = [
     m.strip()
-    for m in (
-        os.getenv("CODEX_MODELS")
-        or "gpt-6.1-sol,gpt-6-astra,gpt-6.1-terra,gpt-6-sol,gpt-6-luna,"
-        "gpt-5.6-sol,gpt-5.6-terra,gpt-5.6-luna"
-    ).split(",")
+    for m in (os.getenv("CODEX_MODELS") or ",".join(CODEX_CATALOG)).split(",")
     if m.strip()
 ]
-# 快取裡沒有該模型時的 context 後備值（0.169.0 目錄：gpt-6.1-sol / gpt-6.1-terra 為 500K、
-# 其餘 272K；有快取時一律用快取的 context_window，後備值偏小只會提早壓縮）
+# 目錄和快取都沒有該模型時的 context 後備值
 CODEX_CONTEXT_LENGTH = int(os.getenv("CODEX_CONTEXT_LENGTH", "272000"))
 # 沙箱模式：read-only / workspace-write / danger-full-access / bypass
 # 容器內若因 landlock 不可用導致沙箱建立失敗，可改成 bypass（容器本身即隔離邊界）。
 CODEX_SANDBOX_MODE = os.getenv("CODEX_SANDBOX_MODE", "read-only")
+
+# ---- Google Gemini（已登入的 Antigravity CLI）----
+GEMINI_BIN = os.getenv("GEMINI_BIN") or "agy"
+GEMINI_CREDS_DIR = Path(os.getenv("GEMINI_CREDS_DIR") or "~/.gemini/antigravity-cli").expanduser().resolve()
+GEMINI_TIMEOUT = float(os.getenv("GEMINI_TIMEOUT", "300"))
+GEMINI_MODELS = [m.strip() for m in os.getenv("GEMINI_MODELS", "").split(",") if m.strip()]
+# 模型清單未提供 context，聊天時會優先採用 ACP usage_update 回報的容量。
+GEMINI_CONTEXT_LENGTH = int(os.getenv("GEMINI_CONTEXT_LENGTH", "1048576"))
 
 # ---- 提示詞歷史（sd-webui-prompt-history 擴充）----
 # 指向該擴充的 data 目錄（含 data.json 與 <id>.jpg）。空字串＝功能停用。

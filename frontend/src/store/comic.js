@@ -340,10 +340,7 @@ function aiOptions(settings) {
   const engine = chat.settings.engine;
   const model = chat.settings.chatModel;
   const models = chat.models || [];
-  const canSee = (name) =>
-    engine === "claude_cli" ||
-    engine === "codex" ||
-    !!models.find((m) => m.name === name)?.supports_vision;
+  const canSee = (name) => !!models.find((m) => m.name === name)?.supports_vision;
   let checkModel = settings.checkModel || "";
   if (!checkModel || !models.some((m) => m.name === checkModel)) {
     checkModel = canSee(model) ? model : models.find((m) => m.supports_vision)?.name || model;

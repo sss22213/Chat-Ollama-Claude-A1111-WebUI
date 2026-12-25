@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { X, FolderOpen, HardDrive, Loader2, AlertTriangle, Pencil } from "lucide-react";
-import { useChat, normEffort } from "../store/chat";
+import { useChat, activeChatModel, normEffort } from "../store/chat";
 import { useT, LANGS } from "../i18n";
 import {
   fetchStorage,
@@ -17,13 +17,11 @@ import WebPanel from "./WebPanel";
 import ModulePicker from "./ModulePicker";
 
 // 各引擎可用的推理強度（統一在設定裡呈現，不需切換引擎即可分別調整）
-// ollama 的 effort 依模型 template 而定（gpt-oss、qwen3.8、qwen4…）；目前引擎是 ollama 時改用所選模型宣告的
-// codex / claude 的 options 是「模型能力未知時」的後備；目前引擎是它們時會改用
-// 所選模型宣告的 efforts（GPT-6 / 6.1 / 5.6 系列多了 max/ultra；Opus 4.6 / Sonnet 4.6 沒有 xhigh、
-// Haiku 4.5（完整 ID claude-haiku-4-5；haiku 別名已是 Haiku 5.5）不支援）
+// 當前引擎以模型宣告的 efforts 為準。例如 GPT-6.3 Astra 有 persistent，Gemini Carbon 最高為 high。
 const EFFORT_ENGINES = [
   { key: "claude_cli", label: "Claude", options: ["low", "medium", "high", "xhigh", "max"] },
-  { key: "codex", label: "Codex", options: ["low", "medium", "high", "xhigh"] },
+  { key: "codex", label: "Codex", options: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"] },
+  { key: "gemini", label: "Gemini", options: ["low", "medium", "high", "xhigh"] },
   // Strata：reasoning_effort；none＝不思考直接回答（「顯示思考」關掉時也會送 none）
   { key: "strata", label: "Strata", options: ["none", "low", "medium", "high"] },
   { key: "ollama", label: "Ollama", options: ["low", "medium", "high"] },
@@ -38,16 +36,15 @@ export default function SettingsModal({ onClose }) {
   const samplers = useChat((s) => s.samplers);
   const models = useChat((s) => s.models);
   const img = settings.imageSettings;
-  const modelMaxCtx = models.find((m) => m.name === settings.chatModel)
-    ?.context_length;
+  const activeModel = useChat((s) => activeChatModel(s, s.currentConversation()));
+  const selected = models.find((m) => m.name === activeModel);
+  const modelMaxCtx = selected?.context_length;
   // 各引擎獨立的 effort：一次顯示全部，寫回時只改該引擎的鍵
   const eff = normEffort(settings.effort);
   const setEffortFor = (key, v) =>
     setSettings({ effort: { ...normEffort(settings.effort), [key]: v } });
   // 所選模型宣告的推理強度（models 只載目前引擎的清單，故只有目前引擎可得；ollama 由後端讀模型 template 判斷）
-  const modelEfforts = ["codex", "claude_cli", "strata", "ollama"].includes(settings.engine)
-    ? models.find((m) => m.name === settings.chatModel)?.efforts
-    : null;
+  const modelEfforts = selected?.efforts;
   const effortOptionsFor = (key, fallback) =>
     key === settings.engine && modelEfforts ? modelEfforts : fallback;
 

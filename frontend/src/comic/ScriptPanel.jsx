@@ -1,3 +1,4 @@
+import { modelLabel } from "../components/EngineOptions";
 import { useState } from "react";
 import {
   Wand2,
@@ -107,8 +108,7 @@ export default function ScriptPanel() {
   };
 
   // 看圖檢查能選的模型：CLI 引擎都能看圖；Ollama / Strata 只列支援圖片的
-  const visionModels =
-    engine === "claude_cli" || engine === "codex" ? models : models.filter((m) => m.supports_vision);
+  const visionModels = models.filter((m) => m.supports_vision);
   const busy = c.storyWriting || c.storyboarding;
 
   return (
@@ -565,8 +565,8 @@ export default function ScriptPanel() {
           >
             <option value="">{ct("checkModelAuto")}</option>
             {visionModels.map((m) => (
-              <option key={m.name} value={m.name}>
-                {m.name}
+              <option key={m.name} value={m.name} title={m.name}>
+                {modelLabel(m)}
               </option>
             ))}
           </select>

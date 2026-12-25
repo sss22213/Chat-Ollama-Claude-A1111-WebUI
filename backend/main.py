@@ -25,8 +25,7 @@ import a1111_client
 import booru_characters
 import chat as chat_mod
 import chat_runs
-import claude_client
-import codex_client
+from cli_clients import CLI_CLIENTS
 import comic as comic_mod
 import comics_store
 import config
@@ -103,9 +102,9 @@ class ChatRequest(BaseModel):
     num_ctx: int | None = None
     # 本回合附件的「原始」圖片位元組（未經前端縮圖/轉檔），僅供 read_png_info 讀 metadata。
     image_sources: list[str] | None = None
-    # AI 引擎：ollama | claude_cli | codex
+    # AI 引擎：ollama | claude_cli | codex | gemini | strata
     engine: str = "ollama"
-    # 推理強度（claude: low..max；codex: low..ultra，依模型而定）；ollama 不適用
+    # 推理強度依引擎與模型而定
     effort: str | None = None
     # 啟用的技能 slug（Agent Skill）；空＝不啟用
     skill: str | None = None
@@ -129,10 +128,10 @@ async def health() -> dict[str, Any]:
 
 @app.get("/api/models")
 async def models(engine: str = "ollama", refresh: bool = False) -> list[dict[str, Any]]:
-    if engine == "claude_cli":
-        return claude_client.list_models()
-    if engine == "codex":
-        return codex_client.list_models()
+    if engine == "gemini":
+        return await CLI_CLIENTS[engine].list_models(refresh=refresh)
+    if engine in CLI_CLIENTS:
+        return CLI_CLIENTS[engine].list_models()
     if engine == "strata":
         try:
             return await strata_client.list_models()
@@ -165,8 +164,7 @@ async def engines() -> dict[str, Any]:
     """回報哪些 AI 引擎可用（給前端啟用/停用選項）。"""
     return {
         "ollama": True,
-        "claude_cli": claude_client.available(),
-        "codex": codex_client.available(),
+        **{name: client.available() for name, client in CLI_CLIENTS.items()},
         # 連得上、API key 對、模型已載入（結果快取幾秒）
         "strata": await strata_client.available(),
     }
@@ -979,14 +977,8 @@ async def compact(req: CompactRequest) -> dict[str, Any]:
     )
     notices = ollama_client.start_notices()
     try:
-        if req.engine == "claude_cli":
-            summary = await claude_client.chat_once(
-                req.model,
-                [{"role": "user", "content": "\n\n".join(lines)}],
-                system,
-            )
-        elif req.engine == "codex":
-            summary = await codex_client.chat_once(
+        if req.engine in CLI_CLIENTS:
+            summary = await CLI_CLIENTS[req.engine].chat_once(
                 req.model,
                 [{"role": "user", "content": "\n\n".join(lines)}],
                 system,
@@ -1273,7 +1265,7 @@ async def langgraph_run(req: LgRunRequest) -> StreamingResponse:
     return _sse_stream(events())
 
 
-# ---- MCP 工具閘道（Claude CLI / Codex 原生 MCP 連回來；網址每次對話一個，見 tool_gateway）----
+# ---- MCP 工具閘道（Claude CLI / Codex / Gemini 原生 MCP 連回來；網址每次對話一個，見 tool_gateway）----
 @app.api_route("/mcp/session/{token}", methods=["GET", "POST", "DELETE"], include_in_schema=False)
 async def mcp_gateway_session(token: str, request: Request) -> Response:
     return await tool_gateway.handle_http(token, request)

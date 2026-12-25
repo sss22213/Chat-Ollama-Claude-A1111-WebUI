@@ -10,8 +10,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable
 import httpx
 
 import a1111_client
-import claude_client
-import codex_client
+from cli_clients import CLI_CLIENTS
 import ollama_client
 import ollama_warm
 import settings_store
@@ -22,7 +21,6 @@ import strata_client
 import tool_gateway
 import tools as tools_mod
 import web_tools
-from config import CLAUDE_CONTEXT_LENGTH
 
 log = logging.getLogger(__name__)
 
@@ -578,7 +576,7 @@ async def run_chat(
     if convo_images and any(skill_tools.picks_images(t) for t in skill_tool_defs):
         messages = _append_system(messages, image_list_note(convo_images))
 
-    if engine in ("claude_cli", "codex"):
+    if engine in CLI_CLIENTS:
         # 原生 MCP：CLI 直接呼叫 webui 閘道的工具（生圖、搜尋、技能工具），畫面事件由閘道推回來
         async for s in _run_cli_mcp(
             engine, model, _attach_context_images(messages, recent_images),
@@ -818,7 +816,7 @@ async def run_chat(
         yield _sse({"type": "done"})
 
 
-# ===================== CLI 引擎（Claude CLI / OpenAI Codex）=====================
+# ===================== CLI 引擎（Claude CLI / OpenAI Codex / Gemini）=====================
 #
 # 原生 MCP：啟動 CLI 時掛上 webui 的 MCP 閘道（tool_gateway，這次對話專用的網址），
 # CLI 自己呼叫工具（生圖、搜尋、技能與 A1111 / Civitai Helper 的工具）；閘道把畫面事件推回來，
@@ -852,13 +850,15 @@ _MCP_TAIL_REMINDER = (
 )
 
 
-def _mcp_instructions(names: list[str]) -> str:
-    """CLI 引擎的 system 補充：工具來自 webui 的 MCP 伺服器（名稱以 mcp__webui__ 開頭）。"""
+def _mcp_instructions(names: list[str], engine: str = "") -> str:
+    """CLI 引擎的 system 補充：工具來自 webui 的 MCP 伺服器。"""
+    hint = ("use call_mcp_tool with ServerName webui" if engine == "gemini"
+            else "in your tool list they start with mcp__webui__")
     lines = [
         "",
         "# Tools (IMPORTANT)",
         "You have NO shell and NO file system. Your tools come from the app's MCP server \"webui\" "
-        f"(in your tool list they start with mcp__webui__): {', '.join(names)}. Tool names mentioned "
+        f"({hint}): {', '.join(names)}. Tool names mentioned "
         "by a skill are these same tools. Use them whenever they help; never invent tool results "
         "and never claim you cannot use them.",
     ]
@@ -889,7 +889,7 @@ async def _run_cli_mcp(
     images: list[dict[str, Any]] | None = None,
     prompt_style: str = "",
 ) -> AsyncIterator[str]:
-    """Claude CLI / Codex：掛上 webui 的 MCP 閘道（這次對話專用的網址），CLI 自己呼叫工具。
+    """Claude CLI / Codex / Gemini：掛上 webui 的 MCP 閘道（這次對話專用的網址），CLI 自己呼叫工具。
     CLI 的文字串流與閘道推來的畫面事件（工具呼叫、生圖進度、圖片、搜尋來源、卡片）合併輸出。"""
     init_image = _last_init_image(messages)
     queue: asyncio.Queue = asyncio.Queue()
@@ -904,16 +904,13 @@ async def _run_cli_mcp(
         images=images or [],
     )
     names = [t["function"]["name"] for t in await tool_gateway.schemas(ctx)]
-    system = _base_system(messages) + (_mcp_instructions(names) if names else "")
+    system = _base_system(messages) + (_mcp_instructions(names, engine) if names else "")
     send = _append_to_last_user(messages, _MCP_TAIL_REMINDER) if "generate_image" in names else messages
+    client = CLI_CLIENTS[engine]
+    ctx_len = client.context_length_for(model)
     token = tool_gateway.open_session(ctx) if names else None
     url = tool_gateway.session_url(token) if token else None
-    if engine == "claude_cli":
-        stream = claude_client.chat_stream(model, send, system, think=think, effort=effort, mcp_url=url)
-        ctx_len = _claude_ctx(model)
-    else:
-        stream = codex_client.chat_stream(model, send, system, think=think, effort=effort, mcp_url=url)
-        ctx_len = _codex_ctx(model)
+    stream = client.chat_stream(model, send, system, think=think, effort=effort, mcp_url=url)
 
     async def pump() -> None:
         try:
@@ -942,6 +939,7 @@ async def _run_cli_mcp(
                 break
             if t == "usage":
                 prompt_tokens = ev["prompt_tokens"]
+                ctx_len = ev.get("num_ctx") or ctx_len
             elif t == "thinking":
                 yield _sse({"type": "thinking", "delta": ev["delta"]})
                 degenerated = degen.feed(ev["delta"])
@@ -966,24 +964,7 @@ async def _run_cli_mcp(
             task.cancel()  # 中止（退化、連線斷了）：取消會一路殺掉 CLI 子行程
         if token:
             tool_gateway.close_session(token)
-
-
-def _claude_ctx(model: str) -> int:
-    """該 claude 模型的 context 長度（測試會用假 client 替換模組，故要能後備）。"""
-    try:
-        return claude_client.context_length_for(model)
-    except AttributeError:
-        return CLAUDE_CONTEXT_LENGTH or 200_000
-
-
-def _codex_ctx(model: str) -> int:
-    """該 codex 模型的 context 長度（測試會用假 client 替換模組，故要能後備）。"""
-    try:
-        return codex_client.context_length_for(model)
-    except Exception:
-        from config import CODEX_CONTEXT_LENGTH
-
-        return CODEX_CONTEXT_LENGTH
+        await asyncio.gather(task, return_exceptions=True)
 
 
 def _fmt_png_info(d: dict[str, Any]) -> str:

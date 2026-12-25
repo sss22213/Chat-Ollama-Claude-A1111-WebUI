@@ -1,3 +1,4 @@
+import EngineOptions, { modelLabel } from "../components/EngineOptions";
 import { useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
@@ -108,7 +109,6 @@ export default function WorkflowStudio() {
 function Header() {
   const wt = useWT();
   const engine = useChat((c) => c.settings.engine);
-  const engines = useChat((c) => c.engines);
   const setEngine = useChat((c) => c.setEngine);
   const models = useChat((c) => c.models);
   const chatModel = useChat((c) => c.settings.chatModel);
@@ -133,16 +133,7 @@ function Header() {
         title={wt("engine")}
         className="shrink-0 rounded-lg border border-ink-600 bg-ink-800 px-2 py-1.5 text-sm outline-none focus:border-ink-500"
       >
-        <option value="ollama">Ollama</option>
-        <option value="claude_cli" disabled={!engines.claude_cli}>
-          Claude CLI
-        </option>
-        <option value="codex" disabled={!engines.codex}>
-          Codex CLI
-        </option>
-        <option value="strata" disabled={!engines.strata}>
-          Strata
-        </option>
+        <EngineOptions />
       </select>
       <select
         value={chatModel}
@@ -151,8 +142,8 @@ function Header() {
       >
         {models.length === 0 && <option>{chatModel || "—"}</option>}
         {models.map((m) => (
-          <option key={m.name} value={m.name}>
-            {(m.supports_vision ? "👁 " : "") + m.name}
+          <option key={m.name} value={m.name} title={m.name}>
+            {(m.supports_vision ? "👁 " : "") + modelLabel(m)}
           </option>
         ))}
       </select>

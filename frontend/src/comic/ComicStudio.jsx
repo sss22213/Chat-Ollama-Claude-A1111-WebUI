@@ -1,3 +1,4 @@
+import EngineOptions, { modelLabel } from "../components/EngineOptions";
 import { useEffect, useState } from "react";
 import {
   ArrowLeft,
@@ -45,7 +46,6 @@ export default function ComicStudio() {
 
   const models = useChat((s) => s.models);
   const engine = useChat((s) => s.settings.engine);
-  const engines = useChat((s) => s.engines);
   const setEngine = useChat((s) => s.setEngine);
   const chatModel = useChat((s) => s.settings.chatModel);
   const setSettings = useChat((s) => s.setSettings);
@@ -130,16 +130,7 @@ export default function ComicStudio() {
           title={ct("engine")}
           className="max-w-[7.5rem] shrink-0 rounded-lg border border-ink-600 bg-ink-800 px-2 py-1.5 text-sm outline-none focus:border-ink-500 md:max-w-none"
         >
-          <option value="ollama">Ollama</option>
-          <option value="claude_cli" disabled={!engines.claude_cli}>
-            Claude CLI
-          </option>
-          <option value="codex" disabled={!engines.codex}>
-            Codex CLI
-          </option>
-          <option value="strata" disabled={!engines.strata}>
-            Strata
-          </option>
+          <EngineOptions />
         </select>
         <select
           value={chatModel}
@@ -148,8 +139,8 @@ export default function ComicStudio() {
         >
           {models.length === 0 && <option>{chatModel || "—"}</option>}
           {models.map((m) => (
-            <option key={m.name} value={m.name}>
-              {m.name}
+            <option key={m.name} value={m.name} title={m.name}>
+              {modelLabel(m)}
             </option>
           ))}
         </select>
