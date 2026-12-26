@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import json
 import logging
@@ -11,6 +12,7 @@ from typing import Any, AsyncIterator
 
 import httpx
 
+import ollama_warm
 import settings_store
 from config import HTTP_TIMEOUT
 
@@ -171,15 +173,6 @@ def think_value(
     return e if e in sendable else True
 
 
-_BLOB_FROM = re.compile(r"(?m)^FROM\s+\S*/blobs/(sha256-[0-9a-f]{64})\s*$")
-
-
-async def model_blobs(model: str) -> list[str]:
-    """這個模型的檔案在 Ollama models/blobs 底下的檔名（sha256-…）；問不到回 []。"""
-    async with httpx.AsyncClient(timeout=30) as client:
-        return (await _show(client, model))["blobs"]
-
-
 async def model_think_levels(model: str) -> list[str]:
     """這個模型能選的推理強度（見 think_levels）；問不到回 []。"""
     async with httpx.AsyncClient(timeout=30) as client:
@@ -197,7 +190,7 @@ async def _show(client: httpx.AsyncClient, model: str) -> dict[str, Any]:
     if model in _show_cache:
         return _show_cache[model]
     info = {"caps": [], "ctx": None, "levels": [], "level_default": None,
-            "sendable": API_THINK_LEVELS, "blobs": []}
+            "sendable": API_THINK_LEVELS}
     try:
         resp = await client.post(
             f"{settings_store.get_ollama_url()}/api/show",
@@ -207,8 +200,6 @@ async def _show(client: httpx.AsyncClient, model: str) -> dict[str, Any]:
         resp.raise_for_status()
         d = resp.json()
         info["caps"] = d.get("capabilities", []) or []
-        # Modelfile 的 FROM …/blobs/sha256-…：這個模型的檔案（模型本體、投影器），查表預讀用
-        info["blobs"] = _BLOB_FROM.findall(d.get("modelfile") or "")
         if "thinking" in info["caps"]:
             # Ollama 自己回報的等級優先（內建 renderer 的模型）；沒有才從 template 判斷
             info["levels"], info["level_default"] = reported_think_levels(d.get("thinking"))
@@ -237,6 +228,14 @@ async def model_supports_vision(model: str) -> bool:
         return "vision" in (await _show(client, model))["caps"]
 
 
+@contextlib.asynccontextmanager
+async def _inference_client(model: str) -> AsyncIterator[httpx.AsyncClient]:
+    # 也涵蓋摘要、子代理和工作流程等不經 /api/chat 入口的請求。
+    with ollama_warm.manager.using(model):
+        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+            yield client
+
+
 async def chat_stream(
     model: str,
     messages: list[dict[str, Any]],
@@ -260,7 +259,7 @@ async def chat_stream(
     if num_ctx:
         payload["options"] = {"num_ctx": int(num_ctx)}
 
-    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+    async with _inference_client(model) as client:
         async with client.stream(
             "POST", f"{settings_store.get_ollama_url()}/api/chat", json=payload
         ) as resp:
@@ -336,7 +335,7 @@ async def chat_once(
     if num_ctx:
         payload["options"] = {"num_ctx": int(num_ctx)}
     url = f"{settings_store.get_ollama_url()}/api/chat"
-    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+    async with _inference_client(model) as client:
         can_think = "thinking" in (await _show(client, model))["caps"]
         if can_think and think is not None:
             payload["think"] = bool(think)

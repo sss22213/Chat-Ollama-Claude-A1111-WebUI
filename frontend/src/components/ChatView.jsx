@@ -1,9 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { imageNumbers, useChat } from "../store/chat";
+import { contextMessages, imageNumbers, useChat } from "../store/chat";
 import { useT } from "../i18n";
 import Message from "./Message";
 import Composer from "./Composer";
-import { Wand2, Loader2, ChevronUp } from "lucide-react";
+import ChatTools from "./ChatTools";
+import { Wand2, Loader2, ChevronUp, ArrowDown } from "lucide-react";
 
 // 一開始只畫最近這麼多則：長對話（上百則、幾十張圖）一次全畫要解析所有 Markdown，畫面會卡住；
 // 更早的按上方的按鈕再往前展開（每次再多這麼多則）。
@@ -25,22 +26,27 @@ export default function ChatView() {
       hidden = Math.max(0, messages.length - PAGE);
       setWin({ id: convo.id, hidden });
     } else {
-      hidden = Math.min(win.hidden, messages.length);
+      hidden = Math.min(win.hidden, Math.max(0, messages.length - PAGE));
     }
   }
 
   // 串流時自動捲到底
   const contentRef = useRef(null);
   const stick = useRef(true); // 畫面目前在最底嗎
-  useEffect(() => {
+  const [away, setAway] = useState(false);
+  const latest = () => {
+    stick.current = true;
+    setAway(false);
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-    stick.current = true;
-  }, [messages]);
+  };
+  useLayoutEffect(latest, [convo?.id, loading]);
   // 在最底時，內容之後才變高（圖片載入完成）也跟著捲到底；使用者往上捲去看舊訊息時不動
   const onScroll = () => {
     const el = scrollRef.current;
-    if (el) stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    if (!el) return;
+    stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 8;
+    setAway(!stick.current);
   };
   useEffect(() => {
     const el = scrollRef.current;
@@ -50,12 +56,14 @@ export default function ChatView() {
       if (stick.current) el.scrollTop = el.scrollHeight;
     });
     ro.observe(inner);
+    ro.observe(el);
     return () => ro.disconnect();
   }, []);
 
   // 往前展開時畫面停在原本看的那則（不然新畫出來的訊息會把內容往下推）
   const heightBefore = useRef(null);
   const showEarlier = () => {
+    stick.current = false;
     heightBefore.current = scrollRef.current?.scrollHeight ?? null;
     setWin((w) => ({ ...w, hidden: Math.max(0, Math.min(w.hidden, messages.length) - PAGE) }));
   };
@@ -78,7 +86,7 @@ export default function ChatView() {
           ) : (
             (() => {
               // 圖上的編號（#1 最舊），可以跟 AI 說「把 #3 加到範例圖」；用全部訊息算，沒畫出來的也佔編號
-              const numbers = imageNumbers(messages);
+              const numbers = imageNumbers(contextMessages(messages));
               return (
                 <>
                   {hidden > 0 && (
@@ -103,7 +111,16 @@ export default function ChatView() {
           )}
         </div>
       </div>
-      <Composer />
+      <div className="relative">
+        {away && (
+          <button onClick={latest} title={t("jumpLatest")} aria-label={t("jumpLatest")}
+            className="absolute bottom-3 left-1/2 z-10 -translate-x-1/2 rounded-full border border-ink-600 bg-ink-800 p-2 shadow-lg hover:bg-ink-700">
+            <ArrowDown size={17} />
+          </button>
+        )}
+      </div>
+      <ChatTools key={`tools-${convo?.id}`} />
+      <Composer key={convo?.id} />
     </div>
   );
 }

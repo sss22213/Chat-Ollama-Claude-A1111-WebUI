@@ -13,6 +13,7 @@ import contextlib
 import json
 import logging
 import time
+import uuid
 from typing import Any, AsyncIterator
 
 import conversations_store
@@ -61,6 +62,11 @@ class ChatRun:
         self.loop = asyncio.get_running_loop()
         self.task: asyncio.Task | None = None
         self.timer: asyncio.TimerHandle | None = None
+        self.save_lock = asyncio.Lock()
+        self.answer: asyncio.Future[str] | None = None
+        self.steering: list[str] = []
+        self.cli_wake = None
+        self.agents = None
         self.closing = False  # 已在收尾：不能再取消，否則 done 送不出去
         # 最後一次存檔的 (改之前, 之後) updated_at：中途接上的網頁靠它確認自己的版本（snapshot 帶著）
         self.saved: tuple[float, float] | None = None
@@ -68,9 +74,18 @@ class ChatRun:
     def apply(self, e: dict[str, Any]) -> None:
         """事件 → 助理訊息。"""
         m, t = self.message, e.get("type")
-        if t == "thinking":
+        if t == "question":
+            m.update(question=e["question"], toolRunning=False, progress=None)
+        elif t == "input":
+            m.update(question=None)
+            m.setdefault("inputs", []).append(e["input"])
+        elif t == "agents":
+            m.update(agents=e["agents"])
+        elif t == "thinking":
+            m.update(toolRunning=False, phase="thinking", progress=None)
             m["thinking"] += e.get("delta") or ""
         elif t == "token":
+            m.update(phase="writing", progress=None)
             m["content"] += e.get("delta") or ""
             m["toolRunning"] = False  # 開始輸出答案代表工具階段結束
         elif t == "tool_call":
@@ -97,10 +112,6 @@ class ChatRun:
             m["images"].append({"url": e.get("url"), "params": e.get("params"), "info": e.get("info") or "",
                                 "at": _js_len(m["content"])})
             m.update(toolRunning=False, progress=None)
-        elif t == "warm":
-            # 查表預讀的進度（ollama_warm）；讀完就拿掉
-            m["warm"] = ({"value": e.get("value") or 0, "done": e.get("done") or 0, "total": e.get("total") or 0,
-                          "rate": e.get("rate") or 0} if e.get("state") == "reading" else None)
         elif t == "skills":
             # 觸發時才載入：這則回覆用了哪些技能（下一輪由前端當 skills_loaded 送回來沿用）
             m.update(skills=list(e.get("skills") or []), skillNames=list(e.get("names") or []))
@@ -108,6 +119,55 @@ class ChatRun:
             self.usage = {"prompt_tokens": e.get("prompt_tokens"), "num_ctx": e.get("num_ctx")}
         elif t == "error":
             m.update(toolRunning=False, error=e.get("message"))
+
+    def emit(self, event: dict[str, Any]) -> None:
+        self.apply(event)
+        self.publish(event)
+
+    async def ask(self, text: str, options: list[str] | None = None) -> str:
+        """等待時間不計入執行上限。只有持有本次問題 id 的答案才會喚醒這一輪。"""
+        if self.answer is not None or self.closing:
+            raise ValueError("目前無法提問")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("問題不能是空白")
+        choices = [x.strip() for x in options if isinstance(x, str) and x.strip()] if isinstance(options, list) else []
+        question = {"id": uuid.uuid4().hex, "text": text.strip(), "options": choices[:12]}
+        self.answer = self.loop.create_future()
+        remaining = self.timer.when() - self.loop.time() if self.timer else CHAT_RUN_TIMEOUT
+        if self.timer:
+            self.timer.cancel()
+        self.emit({"type": "question", "question": question})
+        try:
+            await self.save()
+            return await self.answer
+        finally:
+            self.answer = None
+            if not self.closing:
+                self.timer = self.loop.call_later(max(0, remaining), _expire, self)
+
+    def submit(self, message_id: str, text: str, question_id: str | None) -> None:
+        if self.closing or message_id != self.msg_id or not text.strip():
+            raise ValueError("回覆已結束或訊息無效")
+        question = self.message.get("question")
+        if self.answer is not None:
+            if self.answer.done() or not question or question["id"] != question_id:
+                raise ValueError("請回答目前等待中的問題")
+            self.answer.set_result(text)
+        elif question_id is not None:
+            raise ValueError("這個問題已結束")
+        else:
+            self.steering.append(text)
+            if self.cli_wake:
+                self.cli_wake()
+        self.emit({"type": "input", "input": {
+            "at": _js_len(self.message["content"]), "text": text, "imageCount": len(self.message["images"]),
+            "question": question["text"] if question else None,
+        }})
+
+    def take_input(self) -> str:
+        text = "\n".join(self.steering)
+        self.steering.clear()
+        return text
 
     def publish(self, event: dict[str, Any] | None) -> None:
         for q in self.subscribers:
@@ -117,12 +177,13 @@ class ChatRun:
         """存進對話（生圖進度只給正在看的人，不存）。對話已刪就回 None。
         存好後送 saved 事件（改之前 / 之後的 updated_at）：在它之前的事件網頁都收到了，
         本機版本是改之前那個的網頁就能跟上，之後整則存檔（換模型等）不會被當成舊版本而衝突。"""
-        patch = {k: v for k, v in self.message.items() if k != "progress"}
-        saved = await asyncio.to_thread(conversations_store.update_message, self.conv_id, self.msg_id, patch)
-        if saved:
-            self.saved = saved
-            self.publish({"type": "saved", "prev": saved[0], "updated_at": saved[1]})
-        return saved
+        async with self.save_lock:
+            patch = {k: v for k, v in self.message.items() if k != "progress"}
+            saved = await asyncio.to_thread(conversations_store.update_message, self.conv_id, self.msg_id, patch)
+            if saved:
+                self.saved = saved
+                self.publish({"type": "saved", "prev": saved[0], "updated_at": saved[1]})
+            return saved
 
 
 async def _drive(run: ChatRun, stream: AsyncIterator[str]) -> None:
@@ -133,8 +194,7 @@ async def _drive(run: ChatRun, stream: AsyncIterator[str]) -> None:
             ev = json.loads(chunk.removeprefix("data: "))
             if ev.get("type") == "done":
                 continue  # 收尾時才送，那時已經存好了
-            run.apply(ev)
-            run.publish(ev)
+            run.emit(ev)
             if ev.get("type") in _SAVE_NOW or time.monotonic() - saved_at >= _SAVE_EVERY:
                 await run.save()
                 saved_at = time.monotonic()
@@ -151,8 +211,10 @@ async def _drive(run: ChatRun, stream: AsyncIterator[str]) -> None:
             run.timer.cancel()
         with contextlib.suppress(Exception):
             await stream.aclose()
+        if run.agents:
+            await run.agents.close()
     m = run.message
-    m.update(status="done", toolRunning=False, content=_strip_note(m["content"]))
+    m.update(status="done", toolRunning=False, content=_strip_note(m["content"]), question=None, cancelled=cancelled)
     m.pop("progress", None)
     saved = None
     try:
@@ -175,10 +237,10 @@ def _expire(run: ChatRun) -> None:
     run.task.cancel()
 
 
-def start(conv_id: str, msg_id: str, stream: AsyncIterator[str]) -> ChatRun:
+def start(conv_id: str, msg_id: str, stream: AsyncIterator[str], *, run: ChatRun | None = None) -> ChatRun:
     if conv_id in _runs:
         raise Busy
-    run = ChatRun(conv_id, msg_id)
+    run = run or ChatRun(conv_id, msg_id)
     _runs[conv_id] = run
     run.task = asyncio.create_task(_drive(run, stream))
     run.timer = run.loop.call_later(CHAT_RUN_TIMEOUT, _expire, run)

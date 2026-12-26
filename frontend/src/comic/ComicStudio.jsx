@@ -309,7 +309,7 @@ export default function ComicStudio() {
 // （Ollama 用設定的 num_ctx，其他引擎用模型本身的 context 長度）。點擊開啟設定。
 function CtxChip({ onClick }) {
   const t = useT();
-  const usage = useChat((s) => s.usage);
+  const usage = useChat((s) => s.sessions[s.currentId]?.usage);
   const engine = useChat((s) => s.settings.engine);
   const chatModel = useChat((s) => s.settings.chatModel);
   const models = useChat((s) => s.models);

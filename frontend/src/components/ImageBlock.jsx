@@ -29,10 +29,11 @@ export default function ImageBlock({ img, no }) {
   const p = img.params || {};
 
   const useAsInit = async () => {
+    const id = useChat.getState().currentId;
     try {
       const resp = await fetch(img.url);
       const dataUrl = await blobToDataUrl(await resp.blob());
-      addAttachment(dataUrl);
+      addAttachment(dataUrl, null, id);
     } catch {
       /* 忽略 */
     }

@@ -1,49 +1,43 @@
-"""Ollama 的「查表型」模型（Qwen4 這類）：送給 Ollama 之前，先把查表那一段讀進記憶體。
+"""Ollama 大型查表的生命週期。
 
-有些 GGUF 帶著一張很大的查表，llama.cpp 不會把它搬到顯示卡，而是留在模型檔裡：Qwen4 的
-`per_layer_token_embd.weight` 有 13.4 GiB。Ollama 把檔案映射進記憶體，邊算邊從檔案讀這張表，
-所以在這一段進到作業系統的 page cache 之前，每個 token 都在等硬碟；模型檔放在傳統硬碟時，
-prompt 一秒只讀得了一百個左右的 token，回覆要晚好幾分鐘才開始。把那一段循序讀一次，它就在
-cache 裡了。page cache 是主機核心的，這個容器讀過，Ollama 的容器也用得到（兩邊掛的是同一批檔案）。
-
-做法：
-1. 模型 → 模型檔：/api/show 的 Modelfile 裡的 `FROM …/blobs/sha256-…`，對到 OLLAMA_MODELS_DIR/blobs。
-2. 只讀 GGUF 標頭，找名稱以 `token_embd.weight` 結尾的張量在檔案裡的位置；張量的長度＝到下一個
-   張量位置的距離，不必查量化格式。合計不到 1 GiB 的不處理（一般模型的詞嵌入很小）。
-3. 在不在記憶體：在那一段隨機讀幾十頁（關掉預讀）計時，慢的就是去讀了硬碟。不能用 mincore()：
-   對不是檔案擁有者的程序，核心一律回報「都在記憶體」。這個估計分不出 page cache 和快的 SSD，
-   沒關係：兩種情況都不必先讀。
-4. 不在就循序讀一遍，期間送進度事件給聊天畫面；讀完才把請求交給 Ollama。
-
-沒掛模型目錄（OLLAMA_MODELS_DIR 沒設或不是 Ollama 的 models 目錄）＝這個功能關閉。
-任何一步失敗都只記 log，聊天照常送出。
+/api/ps 決定哪些模型已經載入，/api/show 的 FROM 決定對應的唯讀 blob。
+同一份檔案由所有對話和模型別名共用，僅映射大型 token_embd.weight 張量。
+mlock 會把尚未讀取的頁面帶進 RAM。只在背景工作執行緒分批鎖定，
+卸載時 munlock 和 munmap。任何一步失敗都讓 Ollama 照常使用其原有的讀取方式。
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import ctypes
 import logging
+import mmap
 import os
-import random
+import re
 import struct
+import sys
+import threading
 import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, AsyncIterator
 
-import ollama_client
+import httpx
+
 from config import OLLAMA_MODELS_DIR
+import settings_store
 
 log = logging.getLogger("webui")
 
 TABLE_SUFFIX = "token_embd.weight"
-MIN_TABLE_BYTES = 1 << 30      # 查表合計小於這個不處理
-MEMORY_RESERVE = 2 << 30       # 讀進來之後至少還要剩這麼多可用記憶體，不然不讀（會把別的東西擠出去）
+MIN_TABLE_BYTES = 1 << 30
+MEMORY_RESERVE = 2 << 30
 CHUNK_BYTES = 8 << 20
-PROBE_SAMPLES = 32
-PROBE_BUDGET = 2.0             # 估計最多花幾秒
-SLOW_READ_MS = 1.0             # 單頁讀超過這個＝去讀了硬碟
-RESIDENT_TTL = 30.0            # 剛確認在記憶體的檔案，這段時間內不再估（判斷呼叫和聊天連著來）
-TICK = 0.5                     # 進度事件的間隔
+POLL_SECONDS = 3
+OFFLINE_GRACE = 30
 
+_BLOB_FROM = re.compile(r"(?m)^FROM\s+\S*/blobs/(sha256-[0-9a-f]{64})\s*$")
 _GGUF_MAGIC = b"GGUF"
 _VALUE_SIZES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
 _INT_FORMATS = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 10: "<Q", 11: "<q"}
@@ -160,170 +154,374 @@ def merged_ranges(tables: list[dict[str, Any]]) -> list[tuple[int, int]]:
     return [(s, n) for s, n in out]
 
 
-def probe(path: str | os.PathLike, ranges: list[tuple[int, int]], samples: int = PROBE_SAMPLES,
-          budget: float = PROBE_BUDGET) -> float:
-    """那幾段有多少比例不在記憶體（0～1）：隨機讀單頁計時，慢的算不在。"""
-    page = os.sysconf("SC_PAGE_SIZE")
-    total = sum(n for _, n in ranges)
-    if total <= 0:
-        return 0.0
-    times: list[float] = []
-    stop = time.monotonic() + budget
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        for start, length in ranges:
-            os.posix_fadvise(fd, start, length, os.POSIX_FADV_RANDOM)
-        for _ in range(samples):
-            if times and time.monotonic() > stop:
-                break
-            point = random.randrange(total)
-            for start, length in ranges:
-                if point < length:
-                    offset = start + point
-                    break
-                point -= length
-            began = time.perf_counter_ns()
-            os.pread(fd, page, offset - offset % page)
-            times.append((time.perf_counter_ns() - began) / 1e6)
-    finally:
-        os.close(fd)
-    return sum(t > SLOW_READ_MS for t in times) / len(times)
-
-
 def memory_available() -> int | None:
-    """/proc/meminfo 的 MemAvailable（位元組）；讀不到回 None。"""
+    """主機可用記憶體和容器剩餘額度取較小值。無法確認時不鎖定。"""
     try:
         with open("/proc/meminfo", encoding="ascii", errors="replace") as f:
             for line in f:
                 if line.startswith("MemAvailable:"):
-                    return int(line.split()[1]) * 1024
+                    available = int(line.split()[1]) * 1024
+                    break
+            else:
+                return None
+        for limit, usage in (("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
+                             ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes")):
+            if Path(limit).is_file():
+                maximum = Path(limit).read_text().strip()
+                if maximum != "max":
+                    available = min(available, int(maximum) - int(Path(usage).read_text()))
+                break
+        return available
     except (OSError, ValueError, IndexError):
-        pass
-    return None
-
-
-def models_dir() -> Path | None:
-    """掛進來的 Ollama models 目錄（底下要有 blobs/）；沒有回 None＝功能關閉。"""
-    if not OLLAMA_MODELS_DIR:
         return None
-    base = Path(OLLAMA_MODELS_DIR)
-    return base if (base / "blobs").is_dir() else None
 
 
-# ---- 讀取工作：同一個檔案同時只讀一次，別的聊天等同一個 ----
-class _Job:
-    def __init__(self, path: Path, ranges: list[tuple[int, int]]) -> None:
-        self.path, self.ranges = path, ranges
-        self.total = sum(n for _, n in ranges)
-        self.done = 0
-        self.started = time.monotonic()
-        self.error: str | None = None
-        self.task: asyncio.Task | None = None
+def _aligned_ranges(tables: list[dict[str, Any]]) -> list[tuple[int, int]]:
+    """mmap 的 offset 要對齊，兩段共用一個記憶體頁時只鎖一次。"""
+    page = mmap.PAGESIZE
+    aligned = []
+    for item in tables:
+        start, length = item["offset"], item["size"]
+        if length:
+            first = start // page * page
+            end = (start + length + page - 1) // page * page
+            aligned.append({"offset": first, "size": end - first})
+    return merged_ranges(aligned)
 
-    def read(self) -> None:
-        view = memoryview(bytearray(CHUNK_BYTES))
-        fd = os.open(self.path, os.O_RDONLY)
+
+class _LinuxMemory:
+    """直接映射唯讀檔案，避免為了取可寫的 buffer 指標而製作私有副本。"""
+
+    def __init__(self) -> None:
+        if sys.platform != "linux" or ctypes.sizeof(ctypes.c_void_p) != 8:
+            raise OSError("lookup locking requires 64-bit Linux")
+        libc = ctypes.CDLL(None, use_errno=True)
+        region = [ctypes.c_void_p, ctypes.c_size_t]
+        self.mmap = libc.mmap
+        self.mmap.argtypes = [*region, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+        self.mmap.restype = ctypes.c_void_p
+        self.mlock, self.munlock, self.munmap = libc.mlock, libc.munlock, libc.munmap
+        for func in (self.mlock, self.munlock, self.munmap):
+            func.argtypes = region
+            func.restype = ctypes.c_int
+
+    @staticmethod
+    def _error(operation: str) -> OSError:
+        code = ctypes.get_errno()
+        return OSError(code, f"{operation}: {os.strerror(code)}")
+
+    def map(self, fd: int, offset: int, size: int) -> int:
+        addr = self.mmap(None, size, mmap.PROT_READ, mmap.MAP_SHARED, fd, offset)
+        if addr == ctypes.c_void_p(-1).value:
+            raise self._error("mmap")
+        return addr
+
+    def lock(self, address: int, size: int) -> None:
+        if self.mlock(address, size):
+            raise self._error("mlock")
+
+    def release(self, address: int, size: int) -> None:
+        # 即使只鎖了一部分或 munlock 失敗，也要解除整個映射。
+        if self.munlock(address, size):
+            log.warning("%s", self._error("munlock"))
+        if self.munmap(address, size):
+            log.error("%s", self._error("munmap"))
+
+
+def _memlock_limit() -> int | None:
+    if sys.platform != "linux":
+        return None
+    import resource
+
+    limit, _ = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+    return None if limit == resource.RLIM_INFINITY else limit
+
+
+def _check_budget(size: int) -> None:
+    limit = _memlock_limit()
+    if limit is not None:
+        with open("/proc/self/status", encoding="ascii", errors="replace") as status:
+            locked = next(int(line.split()[1]) * 1024 for line in status if line.startswith("VmLck:"))
+        if locked + size > limit:
+            raise OSError(f"memlock limit {limit} bytes, {locked} locked, {size} requested")
+    available = memory_available()
+    if available is None or available < size + MEMORY_RESERVE:
+        raise OSError(f"insufficient RAM: {available} available, {size} requested plus reserve")
+
+
+class _Table:
+    """一個 blob 的所有映射。pin / release 只在單一工作執行緒執行。"""
+
+    def __init__(self, path: Path, model: str) -> None:
+        self.path, self.model = path, model
+        self.stop = threading.Event()
+        self.state = "pending"
+        self.detail = ""
+        self.locked_bytes = 0
+        self.total_bytes = 0
+        self._regions: list[tuple[int, int]] = []
+        self._memory: _LinuxMemory | None = None
+        self._deferred: tuple[int, list[tuple[int, int]]] | None = None
+
+    def retry_after_release(self) -> None:
+        # 切換時舊模型仍在回覆，可能暫時占滿額度。只有尚未開始讀取的查表可再試。
+        if self._deferred is not None:
+            self.pin()
+
+    def pin(self) -> None:
+        if self.stop.is_set():
+            return
         try:
-            for start, length in self.ranges:
-                os.posix_fadvise(fd, start, length, os.POSIX_FADV_SEQUENTIAL)
-                pos, end = start, start + length
-                while pos < end:
-                    got = os.preadv(fd, [view[: min(CHUNK_BYTES, end - pos)]], pos)
-                    if got <= 0:
-                        raise OSError("模型檔比標頭寫的短")
-                    pos += got
-                    self.done += got
+            if self._deferred is None:
+                info = read_tables(self.path)
+                if info["table_bytes"] < MIN_TABLE_BYTES:
+                    self.state = "small"
+                    return
+                self._memory = _LinuxMemory()
+                ranges = _aligned_ranges(info["tables"])
+                self.total_bytes = sum(size for _, size in ranges)
+                self._deferred = info["file_size"], ranges
+            _check_budget(self.total_bytes)
+            file_size, ranges = self._deferred
+            self._deferred = None
+            self.detail = ""
+            self.state = "locking"
+            started = time.monotonic()
+            next_check = 256 << 20
+            with self.path.open("rb") as handle:
+                fd = handle.fileno()
+                if os.fstat(fd).st_size != file_size:
+                    raise OSError("model file changed while reading its header")
+                for offset, size in ranges:
+                    if self.stop.is_set():
+                        return
+                    address = self._memory.map(fd, offset, size)
+                    self._regions.append((address, size))
+                    for pos in range(0, size, CHUNK_BYTES):
+                        if self.stop.is_set():
+                            return
+                        if self.locked_bytes >= next_check:
+                            _check_budget(self.total_bytes - self.locked_bytes)
+                            next_check = self.locked_bytes + (256 << 20)
+                        chunk = min(CHUNK_BYTES, size - pos)
+                        self._memory.lock(address + pos, chunk)
+                        self.locked_bytes += chunk
+            self.state = "locked"
+            log.info("ollama warm: %s: locked %.2f GiB in %.1f s", self.model,
+                     self.locked_bytes / (1 << 30), time.monotonic() - started)
+        except Exception as e:
+            self.detail = str(e)
+            self.state = "fallback"
+            log.warning("ollama warm: %s: using normal model I/O: %s", self.model, e)
         finally:
-            os.close(fd)
+            if self.state != "locked" or self.stop.is_set():
+                self.release()
 
-    def event(self) -> dict[str, Any]:
-        seconds = max(time.monotonic() - self.started, 1e-6)
-        return {"type": "warm", "state": "reading", "done": self.done, "total": self.total,
-                "value": self.done / self.total if self.total else 1.0, "rate": self.done / seconds}
-
-
-_jobs: dict[str, _Job] = {}
-_headers: dict[tuple[str, int, int], dict[str, Any]] = {}  # (路徑, 大小, mtime) → read_tables 的結果
-_resident: dict[str, float] = {}  # 路徑 → 最近一次確認在記憶體的時間
-
-
-def _tables_of(path: Path) -> dict[str, Any]:
-    st = path.stat()
-    key = (str(path), st.st_size, st.st_mtime_ns)
-    if key not in _headers:
-        _headers[key] = read_tables(path)
-    return _headers[key]
+    def release(self) -> None:
+        while self._regions:
+            self._memory.release(*self._regions.pop())
+        if self.locked_bytes:
+            log.info("ollama warm: %s: released %.2f GiB", self.model, self.locked_bytes / (1 << 30))
+        self.locked_bytes = 0
+        if self.stop.is_set():
+            self.state = "released"
 
 
-async def _plan(model: str) -> list[tuple[Path, list[tuple[int, int]]]]:
-    """這個模型要先讀的 (模型檔, 那幾段)；沒有查表、檔案沒掛進來就空清單。"""
-    base = models_dir()
-    if base is None:
-        return []
-    out = []
-    for name in await ollama_client.model_blobs(model):
-        path = base / "blobs" / name
-        if not path.is_file():
-            continue
+def _key(model: str) -> str:
+    return model.strip().removesuffix(":latest")
+
+
+class TableManager:
+    """事件迴圈管理模型的使用狀態。單一工作執行緒依序釋放舊檔、鎖定新檔。"""
+
+    def __init__(self) -> None:
+        self._pool: ThreadPoolExecutor | None = None
+        self._watcher: asyncio.Task | None = None
+        self._wake = asyncio.Event()
+        self._base = ""
+        self._loaded: dict[str, tuple[str, tuple[str, ...]]] = {}
+        self._users: Counter[str] = Counter()
+        self._switched: set[str] = set()
+        self._reloading: Counter[str] = Counter()
+        self._revision = 0
+        self._tables: dict[str, _Table] = {}
+        self._last_ok = 0.0
+
+    async def start(self) -> None:
+        if self._pool or not OLLAMA_MODELS_DIR:
+            return
+        if not await asyncio.to_thread((Path(OLLAMA_MODELS_DIR) / "blobs").is_dir):
+            return
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ollama-table")
+        self._wake = asyncio.Event()
+        self._base = settings_store.get_ollama_url()
+        self._watcher = asyncio.create_task(self._watch())
+
+    async def close(self) -> None:
+        if self._watcher:
+            self._watcher.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._watcher
+            self._watcher = None
+        self._loaded.clear()
+        self._switched.clear()
+        self._sync()
+        if self._pool:
+            pool, self._pool = self._pool, None
+            await asyncio.to_thread(pool.shutdown)
+
+    def _wanted(self, key: str) -> bool:
+        return key not in self._reloading and (key not in self._switched or self._users[key] > 0)
+
+    def _sync(self) -> None:
+        if not self._pool:
+            return
+        owners = {blob: model for model, (_, blobs) in self._loaded.items()
+                  if self._wanted(model) for blob in blobs}
+        retired = self._tables.keys() - owners.keys()
+        for name in retired:
+            table = self._tables.pop(name)
+            table.stop.set()
+            self._pool.submit(table.release)
+        if retired:
+            for table in self._tables.values():
+                self._pool.submit(table.retry_after_release)
+        for name, model in owners.items():
+            if name not in self._tables:
+                path = Path(OLLAMA_MODELS_DIR) / "blobs" / name
+                table = self._tables[name] = _Table(path, model)
+                self._pool.submit(table.pin)
+
+    def switch(self, previous: str, current: str) -> None:
+        """切換只影響 WebUI 的查表鎖定，絕不要求 Ollama 卸載別人的模型。"""
+        old, new = _key(previous), _key(current)
+        if not self._pool or old == new:
+            return
+        if old:
+            self._switched.add(old)
+        self._switched.discard(new)
+        self._sync()
+        self._wake.set()
+
+    @contextlib.contextmanager
+    def using(self, model: str):
+        """一個對話中途執行工具或等待回答時，仍保留模型的使用權。"""
+        key = _key(model)
+        if not self._pool:
+            yield
+            return
+        if not self._users[key]:
+            self._switched.discard(key)
+        self._users[key] += 1
+        self._sync()
+        if key not in self._loaded:
+            self._wake.set()
         try:
-            info = await asyncio.to_thread(_tables_of, path)
-        except (GGUFError, OSError) as e:
-            log.info("ollama warm: %s: cannot read header of %s: %s", model, name, e)
-            continue
-        if info["table_bytes"] >= MIN_TABLE_BYTES:
-            out.append((path, merged_ranges(info["tables"])))
-    return out
+            yield
+        finally:
+            self._users[key] -= 1
+            if not self._users[key]:
+                del self._users[key]
+                self._sync()
+                if key not in self._loaded:
+                    self._wake.set()
+
+    async def track(self, model: str, stream: AsyncIterator[str]) -> AsyncIterator[str]:
+        with self.using(model):
+            async with contextlib.aclosing(stream):
+                async for event in stream:
+                    yield event
+
+    @contextlib.contextmanager
+    def reloading(self, model: str):
+        # 卸載再載入可能發生在兩次 /api/ps 之間，必須明確結束舊的生命週期。
+        key = _key(model)
+        self._revision += 1
+        self._reloading[key] += 1
+        self._switched.discard(key)
+        self._loaded.pop(key, None)
+        self._sync()
+        try:
+            yield
+        finally:
+            self._revision += 1
+            self._reloading[key] -= 1
+            if not self._reloading[key]:
+                del self._reloading[key]
+            self._wake.set()
+
+    async def refresh(self, client: httpx.AsyncClient) -> None:
+        revision = self._revision
+        base = settings_store.get_ollama_url()
+        if base != self._base:
+            self._base = base
+            self._loaded.clear()
+            self._switched.clear()
+            self._sync()
+        resp = await client.get(f"{base}/api/ps")
+        resp.raise_for_status()
+        running = resp.json()["models"]
+        if running is None:
+            running = []
+        if not isinstance(running, list):
+            raise ValueError("invalid Ollama /api/ps response")
+        latest = {}
+        present = set()
+        for item in running:
+            name = item.get("name") or item.get("model")
+            if not name:
+                continue
+            key, digest = _key(name), item.get("digest", "")
+            present.add(key)
+            if key in self._reloading:
+                continue
+            known = self._loaded.get(key)
+            if known and known[0] == digest:
+                latest[key] = known
+            else:
+                # 每次載入只查一次實體檔名，同名模型更新時不能使用舊的能力快取。
+                try:
+                    show = await client.post(f"{base}/api/show", json={"model": name})
+                    show.raise_for_status()
+                    source = show.json().get("modelfile") or ""
+                    latest[key] = digest, tuple(dict.fromkeys(_BLOB_FROM.findall(source)))
+                except (httpx.HTTPError, ValueError, AttributeError, TypeError) as e:
+                    log.warning("ollama warm: cannot identify %s: %s", name, e)
+        # 較早送出的 /api/ps 或 /api/show 回來時，模型可能已被重新載入。
+        if revision != self._revision or base != settings_store.get_ollama_url():
+            self._wake.set()
+            return
+        self._switched.intersection_update(present | self._users.keys())
+        self._loaded = latest
+        self._last_ok = time.monotonic()
+        self._sync()
+
+    async def _watch(self) -> None:
+        async with httpx.AsyncClient(timeout=5) as client:
+            while True:
+                self._wake.clear()
+                try:
+                    await self.refresh(client)
+                except Exception as e:
+                    if self._loaded and time.monotonic() - self._last_ok > OFFLINE_GRACE:
+                        log.warning("ollama warm: lost connection, releasing tables: %s", e)
+                        self._loaded.clear()
+                        self._sync()
+                try:
+                    async with asyncio.timeout(POLL_SECONDS):
+                        await self._wake.wait()
+                except TimeoutError:
+                    pass
+
+    def status(self) -> dict[str, Any]:
+        # 同一份檔案只列一次，避免對使用別名的模型重複加總。
+        tables = []
+        for name, table in self._tables.items():
+            models = [model for model, (_, blobs) in self._loaded.items()
+                      if name in blobs and self._wanted(model)]
+            tables.append({"models": models, "state": table.state, "locked_bytes": table.locked_bytes,
+                           "total_bytes": table.total_bytes, "detail": table.detail})
+        return {"enabled": self._pool is not None, "memlock_limit_bytes": _memlock_limit(), "tables": tables}
 
 
-async def ensure(model: str) -> AsyncIterator[dict[str, Any]]:
-    """送給 Ollama 之前呼叫：模型有查表、而且不在記憶體，就先讀進來。
-    讀的期間每半秒 yield 一個 {"type": "warm", "state": "reading", …}，結束（或失敗）yield state="done"。
-    不需要讀就什麼都不 yield。呼叫端中途不等了（使用者按停止）也沒關係，讀取照樣在背景讀完。"""
-    try:
-        plan = await _plan(model)
-    except Exception as e:  # noqa: BLE001 — 預讀失敗不能擋住聊天
-        log.warning("ollama warm: %s: %s", model, e)
-        return
-    for path, ranges in plan:
-        key = str(path)
-        job = _jobs.get(key)
-        if job is None:
-            if time.monotonic() - _resident.get(key, -1e9) < RESIDENT_TTL:
-                continue
-            try:
-                missing = await asyncio.to_thread(probe, path, ranges)
-            except OSError as e:
-                log.info("ollama warm: %s: probe failed: %s", model, e)
-                continue
-            if missing <= 0.1:
-                _resident[key] = time.monotonic()
-                continue
-            total = sum(n for _, n in ranges)
-            available = memory_available()
-            if available is not None and total + MEMORY_RESERVE > available:
-                log.warning("ollama warm: %s: table %.1f GiB but only %.1f GiB memory available; not reading",
-                            model, total / (1 << 30), available / (1 << 30))
-                continue
-            job = _jobs.get(key)  # 上面等的時候別的聊天可能已經開始讀了
-            if job is None:
-                job = _jobs[key] = _Job(path, ranges)
-                job.task = asyncio.create_task(_run(key, job, model))
-        while not job.task.done():
-            yield job.event()
-            await asyncio.wait({job.task}, timeout=TICK)
-        yield {"type": "warm", "state": "done", "total": job.total, "error": job.error,
-               "seconds": round(time.monotonic() - job.started, 1)}
-
-
-async def _run(key: str, job: _Job, model: str) -> None:
-    try:
-        await asyncio.to_thread(job.read)
-        _resident[key] = time.monotonic()
-        seconds = time.monotonic() - job.started
-        log.info("ollama warm: %s: read %.1f GiB lookup table in %.0f s (%.0f MB/s)", model,
-                 job.total / (1 << 30), seconds, job.total / (1 << 20) / max(seconds, 1e-6))
-    except Exception as e:  # noqa: BLE001
-        job.error = str(e)
-        log.warning("ollama warm: %s: read failed: %s", model, e)
-    finally:
-        _jobs.pop(key, None)
+manager = TableManager()

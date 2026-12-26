@@ -10,9 +10,10 @@ from typing import Any, AsyncIterator, Awaitable, Callable
 import httpx
 
 import a1111_client
+import chat_agents
+from chat_runs import ChatRun
 from cli_clients import CLI_CLIENTS
 import ollama_client
-import ollama_warm
 import settings_store
 import skill_router
 import skill_tools
@@ -77,7 +78,8 @@ def _append_to_last_user(
 
 _OLLAMA_TAIL_REMINDER = (
     "(system reminder: If this request needs an image to be created or modified, you "
-    "MUST call the generate_image or edit_image tool — never print prompt tags as "
+    "may ask for clarification first. Once ready, you MUST call the generate_image or edit_image "
+    "tool — never print prompt tags as "
     "plain text and never claim you cannot generate images. If no image is needed, "
     "ignore this reminder and answer normally.)"
 )
@@ -521,6 +523,40 @@ def _fmt_search(query: str, results: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def _bind_controls(ctx: tool_gateway.ToolContext, run: ChatRun, ask: Callable) -> None:
+    """Extend the existing local dispatcher (including lazy load_skill)."""
+    previous = ctx.call_local
+    ctx.local_tools["ask_user"] = chat_agents.ASK_USER
+    if run.agents:
+        ctx.local_tools.update(chat_agents.TOOLS)
+
+    async def call(name: str, args: dict) -> str:
+        if name == "ask_user":
+            return await ask(args.get("question"), args.get("options"))
+        if run.agents and name in chat_agents.TOOLS:
+            return await run.agents.call(name, args)
+        if previous:
+            return await previous(name, args)
+        raise ValueError(name)
+
+    ctx.call_local = call
+
+
+def _control_prompt(run: ChatRun) -> str:
+    note = ("If clarification or confirmation is needed, call ask_user alone and wait for the user's "
+            "answer before taking action. This takes precedence over image reminders. "
+            "New user instructions during a task supersede conflicting earlier instructions.")
+    if run.agents:
+        note += (" You may delegate independent subtasks with spawn_agent. Give each a self-contained task. "
+                 "Use wait_agent to collect results and synthesize them before finishing. Agents have "
+                 + ("web access." if run.agents.web else "no tools."))
+    return note
+
+
+def _question(text: str) -> bool:
+    return bool(re.search(r"[?？][\s*_」』）)]*$", text))
+
+
 async def run_chat(
     model: str,
     messages: list[dict[str, Any]],
@@ -533,18 +569,14 @@ async def run_chat(
     engine: str = "ollama",
     effort: str | None = None,
     skill: str | None = None,
+    control: ChatRun | None = None,
 ) -> AsyncIterator[str]:
     """主迴圈，yield SSE 字串。
 
-    事件型別：warm / skills / thinking / token / tool_call / progress / image / sources / usage / error / done
+    事件型別：skills / thinking / token / tool_call / progress / image / sources / usage / error / done
     """
     # 觸發時才載入：先判斷這一輪要哪些技能，之後就跟手動指定那幾個一樣。
     # 要在剝掉 skills_loaded 之前（上一輪用了哪些靠它），判斷時就把 skills 事件送出去
-    # 查表型模型（Qwen4 這類）放在傳統硬碟時：先把查表讀進記憶體再交給 Ollama，不然每個 token 都在等硬碟。
-    # 要在下面的技能判斷之前（判斷也是用同一個模型）。不需要讀時這裡什麼都不做
-    if engine == "ollama":
-        async for ev in ollama_warm.ensure(model):
-            yield _sse(ev)
     lazy = skills_store.parse_selection(skill) == [skills_store.LAZY]
     active_skills: list[str] = []
     ckpt: str | None = None
@@ -578,15 +610,46 @@ async def run_chat(
 
     if engine in CLI_CLIENTS:
         # 原生 MCP：CLI 直接呼叫 webui 閘道的工具（生圖、搜尋、技能工具），畫面事件由閘道推回來
-        async for s in _run_cli_mcp(
-            engine, model, _attach_context_images(messages, recent_images),
-            tools_enabled=tools_enabled, web_enabled=web_enabled,
-            skill=skill if skill_tool_defs else None, image_settings=image_settings, prompt_style=prompt_style,
-            think=bool(think), effort=effort, edit_image=edit_image,
-            png_source=(image_sources or [None])[-1], images=convo_images,
-        ):
-            yield s
-        return
+        # CLI 的工具呼叫有自己的逾時。收到提問時先關掉本輪 CLI，等到答案後才以目前歷史續跑。
+        history = _attach_context_images(messages, recent_images)
+        if control:
+            history = _append_system(history, _control_prompt(control))
+        while True:
+            question = []
+            start = len(control.message["content"]) if control else 0
+            async for s in _run_cli_mcp(
+                engine, model, history, tools_enabled=tools_enabled, web_enabled=web_enabled,
+                skill=skill if skill_tool_defs else None, image_settings=image_settings, prompt_style=prompt_style,
+                think=bool(think), effort=effort, edit_image=edit_image, control=control, question=question,
+                png_source=(image_sources or [None])[-1], images=convo_images,
+            ):
+                if not control or json.loads(s.removeprefix("data: "))["type"] != "done":
+                    yield s
+            if not control:
+                return
+            partial = control.message["content"][start:]
+            if not question and _question(partial) and not control.message.get("error"):
+                question.append((partial.strip(), []))
+            if question and not control.steering:
+                text, options = question[0]
+                if not partial.strip().endswith(text):
+                    partial += "\n" + text
+                answer = await control.ask(text, options)
+            elif control.steering:
+                answer = control.take_input()
+            else:
+                yield _sse({"type": "done"})
+                return
+            # Preserve image attachments on the new current user message for CLI vision.
+            attached = next((m["images"] for m in reversed(history) if m.get("role") == "user" and m.get("images")), [])
+            urls = [im["url"] for im in control.message["images"] if im.get("url")]
+            if urls:
+                partial += "\nImages already generated: " + ", ".join(urls)
+                edit_image = _load_generated(urls[-1]) or edit_image
+            history = [*history, {"role": "assistant", "content": partial},
+                       {"role": "user", "content": answer, **({"images": attached} if attached else {})}]
+            if partial.strip():
+                yield _sse({"type": "token", "delta": "\n\n"})
 
     # Ollama 與 Strata（OpenAI 相容）共用下面的主迴圈：strata_client 的介面跟 ollama_client 一樣
     llm = strata_client if engine == "strata" else ollama_client
@@ -622,6 +685,9 @@ async def run_chat(
                 return skill_router.load_result(args.get("skill"), active_skills)
 
             tool_ctx.call_local = _load_skill
+    if control and can_tools:
+        _bind_controls(tool_ctx, control, control.ask)
+        messages = _append_system(messages, _control_prompt(control))
     tool_schema = (await tool_gateway.schemas(tool_ctx) if can_tools else []) or None
 
     convo = [dict(m) for m in messages]
@@ -651,6 +717,13 @@ async def run_chat(
         last_illustrated = 0          # 最近一張圖所在段落的編號（## Scene N）
         continue_mark = -1            # 上次「接著畫」提醒時的 images_done（沒新圖就不再提醒）
         while True:
+            if control and control.steering:
+                convo.append({"role": "user", "content": control.take_input()})
+                suppress_text = False
+                nudged = True
+                seen_calls.clear()
+                if control.message["content"]:
+                    yield _sse({"type": "token", "delta": "\n\n"})
             assistant_content = ""
             tool_calls: list[dict[str, Any]] = []
             degen = _DegenWatch()
@@ -660,6 +733,8 @@ async def run_chat(
                 model, convo, tools=tool_schema, think=ollama_think, num_ctx=num_ctx
             )
             async for chunk in stream:
+                if control and control.steering:
+                    break
                 if chunk.get("error"):
                     yield _sse({"type": "error", "message": str(chunk["error"])})
                     yield _sse({"type": "done"})
@@ -681,8 +756,29 @@ async def run_chat(
                     # 中止這輪串流（斷線後 ollama 會停止生成）；補救重試接手
                     yield _sse({"type": "thinking", "delta": _DEGEN_NOTE})
                     break
+            if control and control.steering:
+                await stream.aclose()
+                if assistant_content:
+                    convo.append({"role": "assistant", "content": assistant_content})
+                continue
             if degenerated:
                 await stream.aclose()  # 確實斷線，讓 ollama 停止生成
+
+            # 普通文字問句也不能被「忘記生圖」的補救機制推著繼續做。
+            questions = [c for c in tool_calls if c.get("function", {}).get("name") == "ask_user"]
+            if _question(assistant_content) and (not tool_calls or (control and not questions)):
+                if suppress_text:
+                    yield _sse({"type": "token", "delta": assistant_content})
+                if control:
+                    answer = await control.ask(assistant_content.strip())
+                    convo.extend([{"role": "assistant", "content": assistant_content},
+                                  {"role": "user", "content": answer}])
+                    nudged = True
+                    suppress_text = False
+                    yield _sse({"type": "token", "delta": "\n\n"})
+                    continue
+                answered = True
+                break
 
             # 防遺忘 3)：沒有正式 tool call 時，撿模型印在文字裡的呼叫殘骸
             if not tool_calls and can_tools and (tools_enabled or skill_tool_map) and assistant_content:
@@ -726,6 +822,10 @@ async def run_chat(
                 answered = True
                 break
 
+            if control and questions:
+                # 先等答案，再由模型重訂後續動作，不執行和問題一起送出的工具。
+                tool_calls = questions[:1]
+                nudged = True
             suppress_text = False  # 有正常動作了，之後的文字照常輸出
             tools_ran = True
             convo.append(
@@ -746,7 +846,12 @@ async def run_chat(
                         args = json.loads(args)
                     except json.JSONDecodeError:
                         args = {}
-                if name in IMAGE_TOOLS:
+                if control and control.steering:
+                    convo.append({"role": "tool", "tool_name": name, "content": "Skipped due to new user input."})
+                    continue
+                if control and (name == "ask_user" or (control.agents and name in chat_agents.TOOLS)):
+                    fresh = True
+                elif name in IMAGE_TOOLS:
                     image_generated = True
                     fresh = True
                     images_done += 1
@@ -783,7 +888,10 @@ async def run_chat(
                     tool_ctx.prompt_style = tool_ctx.prompt_style or ("skill" if tools_enabled else "")
                     skill_tool_map = {t["name"]: t for t in skills_store.tools_for(tool_ctx.skill)}
                     load_def = skill_router.load_tool(active_skills)
-                    tool_ctx.local_tools = {"load_skill": load_def} if load_def else {}
+                    if load_def:
+                        tool_ctx.local_tools["load_skill"] = load_def
+                    else:
+                        tool_ctx.local_tools.pop("load_skill", None)
                     tool_schema = (await tool_gateway.schemas(tool_ctx)) or None
                     yield _sse(skill_router.event(active_skills, "tool"))
 
@@ -845,7 +953,7 @@ def _tool_results_message(results: list[str]) -> str:
 
 _MCP_TAIL_REMINDER = (
     "(system reminder: if this request needs an image to be created or changed, call the "
-    "generate_image tool — or edit_image for the attached image — instead of describing it or "
+    "generate_image tool when ready — or edit_image for the attached image — instead of describing it or "
     "printing prompt tags. If no image is needed, ignore this reminder.)"
 )
 
@@ -888,6 +996,8 @@ async def _run_cli_mcp(
     png_source: str | None,
     images: list[dict[str, Any]] | None = None,
     prompt_style: str = "",
+    control: ChatRun | None = None,
+    question: list | None = None,
 ) -> AsyncIterator[str]:
     """Claude CLI / Codex / Gemini：掛上 webui 的 MCP 閘道（這次對話專用的網址），CLI 自己呼叫工具。
     CLI 的文字串流與閘道推來的畫面事件（工具呼叫、生圖進度、圖片、搜尋來源、卡片）合併輸出。"""
@@ -903,6 +1013,22 @@ async def _run_cli_mcp(
         init_image=init_image, edit_image=edit_image, png_source=png_source or init_image, emit=emit,
         images=images or [],
     )
+    if control:
+        async def ask(text, options):
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError("Question is required")
+            if not question:
+                question.append((text.strip(), options))
+            return "Waiting for user input. End this turn now."
+
+        _bind_controls(ctx, control, ask)
+        ctx.blocked = lambda: bool(question or control.steering or control.closing)
+
+        def interrupt_when_idle():
+            if not ctx.active_calls and ctx.blocked():
+                queue.put_nowait(("interrupt", None))
+
+        ctx.on_idle = interrupt_when_idle
     names = [t["function"]["name"] for t in await tool_gateway.schemas(ctx)]
     system = _base_system(messages) + (_mcp_instructions(names, engine) if names else "")
     send = _append_to_last_user(messages, _MCP_TAIL_REMINDER) if "generate_image" in names else messages
@@ -921,16 +1047,22 @@ async def _run_cli_mcp(
         finally:
             await queue.put(("end", None))
 
+    if control:
+        control.cli_wake = interrupt_when_idle
+        if control.steering:
+            control.cli_wake()
     task = asyncio.create_task(pump())
     prompt_tokens = 0
     degen = _DegenWatch()
     try:
         while True:
             kind, ev = await queue.get()
-            if kind == "end":
+            if kind in ("end", "interrupt"):
                 break
             if kind == "tool":
                 yield _sse(ev)
+                continue
+            if control and ctx.blocked():
                 continue
             t = ev.get("type")
             degenerated = False
@@ -960,6 +1092,10 @@ async def _run_cli_mcp(
         yield _sse({"type": "error", "message": str(e)})
         yield _sse({"type": "done"})
     finally:
+        if control:
+            control.cli_wake = None
+            ctx.blocked = lambda: True
+            ctx.on_idle = None
         if not task.done():
             task.cancel()  # 中止（退化、連線斷了）：取消會一路殺掉 CLI 子行程
         if token:

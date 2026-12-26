@@ -25,6 +25,7 @@ import {
   Wrench,
   Zap,
 } from "lucide-react";
+import ForkConversation from "./ForkConversation";
 import ImageBlock from "./ImageBlock";
 import ImageNo from "./ImageNo";
 import CandidateCards from "./CandidateCards";
@@ -41,6 +42,12 @@ export default memo(Message, (prev, next) => prev.msg === next.msg && sameNumber
 function Message({ msg, imageNo }) {
   const t = useT();
   const isUser = msg.role === "user";
+
+  if (msg.role === "reset") {
+    return <div className="mb-6 flex items-center gap-3 text-xs text-emerald-400">
+      <hr className="flex-1 border-ink-600" />{t("contextReset")}<hr className="flex-1 border-ink-600" />
+    </div>;
+  }
 
   if (isUser) {
     return (
@@ -66,6 +73,7 @@ function Message({ msg, imageNo }) {
                 {msg.content}
               </div>
             )}
+            <ForkConversation msgId={msg.id} />
           </div>
           <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-ink-600">
             <User size={15} />
@@ -84,15 +92,12 @@ function Message({ msg, imageNo }) {
         {msg.compacted && <CompactBadge notices={msg.notices} />}
         {Array.isArray(msg.skills) && <SkillsBadge names={msg.skillNames} slugs={msg.skills} />}
 
-        {/* 查表型模型：送給 Ollama 前先把查表讀進記憶體（只在回覆進行中顯示） */}
-        {msg.warm && msg.status === "streaming" && <WarmActivity warm={msg.warm} />}
-
         {msg.thinking ? (
-          <Thinking text={msg.thinking} streaming={msg.status === "streaming"} />
+          <Thinking text={msg.thinking} streaming={msg.status === "streaming" && !msg.question && !msg.toolRunning && msg.phase !== "writing"} />
         ) : null}
 
         {/* 文字與圖交錯：每張圖插在它生成當下那段文字的下面（故事逐場景出圖時就是「場景文字 → 圖」） */}
-        {interleave(stripEchoedNote(msg.content), msg.images).map((part, i) => (
+        {interleave(stripEchoedNote(msg.content), msg.images, msg.inputs).map((part, i) => (
           <Fragment key={i}>
             {part.text.trim() ? (
               <div className="markdown text-[0.95rem]">
@@ -109,6 +114,16 @@ function Message({ msg, imageNo }) {
             {part.images.map((img, j) => (
               <ImageBlock key={j} img={img} no={imageNo?.[(msg.images || []).indexOf(img)]} />
             ))}
+            {part.input && (
+              <div className="rounded-lg border-l-2 border-sky-500 bg-ink-800 px-3 py-2 text-sm">
+                <div className="text-xs text-sky-300">
+                  {part.input.question
+                    ? (part.text.trim().endsWith(part.input.question) ? t("answerLabel") : part.input.question)
+                    : t("steer")}
+                </div>
+                <div className="whitespace-pre-wrap break-words">{part.input.text}</div>
+              </div>
+            )}
           </Fragment>
         ))}
 
@@ -138,6 +153,15 @@ function Message({ msg, imageNo }) {
 
         {(msg.sources || []).length > 0 && <Sources sources={msg.sources} />}
 
+        {msg.agents?.map((a) => (
+          <details key={a.id} className="rounded-lg bg-ink-800 px-3 py-2 text-sm text-gray-300">
+            <summary className="cursor-pointer">{a.id} · {a.model} · {t("agent_" + a.state)}</summary>
+            <p className="mt-1 break-words text-gray-400">{a.task}</p>
+            <p className="mt-1 whitespace-pre-wrap break-words">{a.result}</p>
+          </details>
+        ))}
+        {msg.cancelled && <p className="text-xs text-gray-400">{t("agent_stopped")}</p>}
+        {msg.status !== "streaming" && <ForkConversation msgId={msg.id} />}
         {msg.error && (
           <div className="flex items-start gap-2 rounded-lg border border-red-900/50 bg-red-950/40 px-3 py-2 text-sm text-red-300">
             <AlertTriangle size={15} className="mt-0.5 shrink-0" />
@@ -156,9 +180,9 @@ function Message({ msg, imageNo }) {
         )}
 
         {msg.status === "streaming" &&
+          !msg.question &&
           !msg.content &&
           !msg.thinking &&
-          !msg.warm &&
           !msg.toolRunning && (
             <StreamingDots />
           )}
@@ -170,25 +194,30 @@ function Message({ msg, imageNo }) {
 // 把訊息文字依圖片的 at（生成當下已輸出的文字長度）切段：[{text, images}]。
 // 切點落在 ``` 程式碼區塊內時往後挪到區塊結束，免得 markdown 被切壞。
 // 舊訊息的圖沒有 at → 全部接在最後（原本的顯示方式）。
-export function interleave(content, images) {
+export function interleave(content, images, inputs = []) {
   const text = content || "";
   const anchored = [];
   const tail = [];
   for (const img of images || []) {
     (Number.isFinite(img?.at) ? anchored : tail).push(img);
   }
-  const groups = [];
-  for (const img of [...anchored].sort((a, b) => a.at - b.at)) {
-    const at = fenceSafe(text, Math.min(Math.max(img.at, 0), text.length));
-    const last = groups[groups.length - 1];
-    if (last && last.at === at) last.images.push(img);
-    else groups.push({ at, images: [img] });
-  }
+  // 回答與引導也依文字位置插入。同一位置有圖時，以送出當下已生成的張數決定先後。
+  const items = anchored.map((img, i) => ({ at: img.at, order: i + 1, img }));
+  for (const input of inputs) items.push({ at: input.at, order: (input.imageCount || 0) + 0.5, input });
   const parts = [];
   let pos = 0;
-  for (const g of groups) {
-    parts.push({ text: text.slice(pos, g.at), images: g.images });
-    pos = g.at;
+  for (const item of items.sort((a, b) => a.at - b.at || a.order - b.order)) {
+    const at = fenceSafe(text, Math.min(Math.max(item.at, 0), text.length));
+    const last = parts.at(-1);
+    if (last && pos === at && !last.input) {
+      if (item.input) last.input = item.input;
+      else last.images.push(item.img);
+    } else {
+      const part = { text: text.slice(pos, at), images: item.img ? [item.img] : [] };
+      if (item.input) part.input = item.input;
+      parts.push(part);
+    }
+    pos = at;
   }
   parts.push({ text: text.slice(pos), images: tail });
   return parts;
@@ -283,33 +312,6 @@ function WebActivity({ toolName }) {
 
 // 技能 API 工具（tools.json 宣告的自訂工具）執行中的提示
 // 技能工具執行中；MCP 工具有回報進度時（例如 MMD 算圖、sd.cpp 改圖）顯示百分比與目前階段
-// 模型的查表正從硬碟讀進記憶體（backend/ollama_warm.py）：已讀 / 全部、速度、估計還要多久
-function WarmActivity({ warm }) {
-  const t = useT();
-  const gib = (n) => (n / 2 ** 30).toFixed(1);
-  const pct = Math.round((warm.value || 0) * 100);
-  const left = warm.rate > 0 ? Math.max(0, Math.round((warm.total - warm.done) / warm.rate)) : null;
-  return (
-    <div className="space-y-1.5 rounded-lg bg-ink-800 px-3 py-2 text-sm text-sky-300" data-testid="warm-activity">
-      <div className="flex min-w-0 items-center gap-2">
-        <Loader2 size={15} className="shrink-0 animate-spin" />
-        <span className="min-w-0 truncate">{t("warmReading")}</span>
-        <span className="ml-auto shrink-0 tabular-nums text-xs text-gray-400">{pct}%</span>
-      </div>
-      <div className="h-1 w-full overflow-hidden rounded-full bg-ink-700">
-        <div
-          className="h-full rounded-full bg-sky-400/80 transition-all duration-300"
-          style={{ width: `${Math.max(pct, 3)}%` }}
-        />
-      </div>
-      <div className="truncate text-xs tabular-nums text-gray-400">
-        {t("warmDetail", { done: gib(warm.done), total: gib(warm.total), rate: Math.round(warm.rate / 2 ** 20) })}
-        {left != null ? ` · ${t("warmLeft", { s: left })}` : ""}
-      </div>
-    </div>
-  );
-}
-
 function ToolActivity({ toolName, progress }) {
   const t = useT();
   const pct = Math.round((progress?.value || 0) * 100);

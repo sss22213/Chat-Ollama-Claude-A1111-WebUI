@@ -53,6 +53,10 @@ class ToolContext:
     # 對話裡編號過的圖（chat.conversation_images）：技能工具用 image_numbers 指定圖時從這裡取
     images: list[dict[str, Any]] = field(default_factory=list)
     emit: Emit | None = None
+    # CLI 可同時發出多個工具請求。引導或提問後不再接受舊指示，已開始的工具先完成。
+    blocked: Callable[[], bool] | None = None
+    on_idle: Callable[[], None] | None = None
+    active_calls: int = 0
     # 工作流裡的 Python 函式（Claude CLI / Codex 透過閘道呼叫時，轉回工作流執行）：
     # local_tools＝{名稱: function schema}，call_local(名稱, 參數) → 結果文字
     local_tools: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -144,7 +148,25 @@ async def _server(ctx: ToolContext) -> mcp_lite.McpServer:
         raise ValueError(f"沒有工具「{'、'.join(missing)}」：可用 generate_image、web_search、fetch_url、技能的"
                          "工具或 A1111 / Civitai Helper / sd.cpp / MMD 動畫 MCP 的工具名稱（連不上的伺服器沒有"
                          "工具；技能的腳本工具要在設定頁開啟「允許技能執行腳本」）；也可以用 tools=\"auto\" 讓模型自己挑")
+    if ctx.blocked:
+        # Check each tools/call, including calls in an HTTP batch.
+        for tool in server.tools.values():
+            tool.handler = _guarded(ctx, tool.handler)
     return server
+
+
+def _guarded(ctx: ToolContext, handler: Callable):
+    async def call(args, mctx):
+        if ctx.blocked():
+            raise mcp_lite.ToolError("Waiting for updated instructions")
+        ctx.active_calls += 1
+        try:
+            return await handler(args, mctx)
+        finally:
+            ctx.active_calls -= 1
+            if not ctx.active_calls and ctx.on_idle:
+                ctx.on_idle()
+    return call
 
 
 _READ_ONLY_BUILTIN = {"web_search", "fetch_url", "read_png_info"}
@@ -278,8 +300,11 @@ async def run(ctx: ToolContext, name: str, args: dict[str, Any]) -> AsyncIterato
                 yield queue.get_nowait()
             break
     finally:
+        if not getter.done():
+            getter.cancel()
         if not task.done():
             task.cancel()
+        await asyncio.gather(getter, task, return_exceptions=True)
     res = task.result()
     content = res.get("content") or []
     text = "\n".join(c.get("text") or "" for c in content if c.get("type") == "text")

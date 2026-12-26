@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { X, FolderOpen, HardDrive, Loader2, AlertTriangle, Pencil } from "lucide-react";
-import { useChat, activeChatModel, normEffort } from "../store/chat";
+import { useChat, useConversationSettings, activeChatModel, normEffort } from "../store/chat";
 import { useT, LANGS } from "../i18n";
 import {
   fetchStorage,
+  fetchModels,
   setStorage as apiSetStorage,
   fetchPromptHistoryDir,
   fetchSkillsDir,
@@ -11,6 +12,7 @@ import {
   saveSkillScripts,
   saveSkillMaxChars,
 } from "../lib/api";
+import EngineOptions from "./EngineOptions";
 import DirectoryPicker from "./DirectoryPicker";
 import SourcesPanel from "./SourcesPanel";
 import WebPanel from "./WebPanel";
@@ -29,7 +31,7 @@ const EFFORT_ENGINES = [
 
 export default function SettingsModal({ onClose }) {
   const t = useT();
-  const settings = useChat((s) => s.settings);
+  const settings = useConversationSettings();
   const setSettings = useChat((s) => s.setSettings);
   const setImageSettings = useChat((s) => s.setImageSettings);
   const sdModels = useChat((s) => s.sdModels);
@@ -340,6 +342,10 @@ export default function SettingsModal({ onClose }) {
                 <p className="text-xs text-gray-500">{t("numCtxStrataHint")}</p>
               </Field>
             )}
+          </Section>
+
+          <Section title={t("agents")}>
+            <AgentSettings value={settings.agentConfig} onChange={(agentConfig) => setSettings({ agentConfig })} />
           </Section>
 
           {/* 服務來源 */}
@@ -794,6 +800,9 @@ function Toggle({ label, checked, onChange, hint }) {
         <span className="text-sm text-gray-300">{label}</span>
         <button
           type="button"
+          role="switch"
+          aria-checked={checked}
+          aria-label={label}
           onClick={() => onChange(!checked)}
           className={`relative h-6 w-11 rounded-full transition ${
             checked ? "bg-emerald-600" : "bg-ink-600"
@@ -808,5 +817,46 @@ function Toggle({ label, checked, onChange, hint }) {
       </label>
       {hint && <p className="text-xs text-gray-500">{hint}</p>}
     </div>
+  );
+}
+
+export function AgentSettings({ value = {}, onChange }) {
+  const t = useT();
+  const [models, setModels] = useState([]);
+  const update = (patch) => onChange({ ...value, ...patch });
+  const field = "w-full rounded-lg border border-ink-600 bg-ink-800 px-3 py-2 text-sm";
+  useEffect(() => {
+    if (!value.enabled || !value.engine) return;
+    let live = true;
+    setModels([]);
+    fetchModels(value.engine).then((list) => { if (live) setModels(list); }).catch(() => {});
+    return () => { live = false; };
+  }, [value.enabled, value.engine]);
+  return (
+    <>
+      <Toggle label={t("agentEnable")} checked={!!value.enabled} onChange={(enabled) => update({ enabled })}
+        hint={t("agentHint")} />
+      {value.enabled && <>
+        <Field label={t("engine")}>
+          <select className={field} value={value.engine || ""}
+            onChange={(e) => update({ engine: e.target.value || null, model: "" })}>
+            <option value="">{t("agentParent")}</option>
+            <EngineOptions />
+          </select>
+        </Field>
+        {value.engine && <select aria-label={t("agents")} className={field} value={value.model || ""}
+          onChange={(e) => update({ model: e.target.value })}>
+          <option value="">{t("agentParent")}</option>
+          {models.map((m) => <option key={m.name} value={m.name}>{m.name}</option>)}
+        </select>}
+        <Field label={t("agentParallel")}>
+          <select className={field} value={value.parallel || 2}
+            onChange={(e) => update({ parallel: Number(e.target.value) })}>
+            {[1, 2, 3, 4].map((n) => <option key={n}>{n}</option>)}
+          </select>
+        </Field>
+        <Toggle label={t("agentWeb")} checked={!!value.web} onChange={(web) => update({ web })} />
+      </>}
+    </>
   );
 }

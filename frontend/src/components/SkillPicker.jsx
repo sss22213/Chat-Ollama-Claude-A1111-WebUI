@@ -16,7 +16,7 @@ import {
   AlertCircle,
   RefreshCw,
 } from "lucide-react";
-import { useChat, skillSelection, SKILL_MODES } from "../store/chat";
+import { useChat, useConversationSettings, skillSelection, SKILL_MODES } from "../store/chat";
 import { useT } from "../i18n";
 import {
   fetchSkill,
@@ -46,7 +46,7 @@ Generate images with the app's built-in image tool (local Stable Diffusion).
 export default function SkillPicker({ onClose }) {
   const t = useT();
   const skills = useChat((s) => s.skills);
-  const settings = useChat((s) => s.settings);
+  const settings = useConversationSettings();
   const selected = skillSelection(settings);
   const isAuto = selected.includes("__auto__");
   const isLazy = selected.includes("__lazy__");

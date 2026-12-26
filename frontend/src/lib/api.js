@@ -9,6 +9,23 @@ export async function fetchModels(engine = "ollama", refresh = false) {
   return r.json();
 }
 
+// 只讀取 WebUI 後端已記錄的狀態，不會啟動 Ollama 模型。
+export async function fetchLookupStatus(signal) {
+  const r = await fetch("/api/ollama/lookup", { signal, cache: "no-store" });
+  if (!r.ok) throw new Error(r.statusText);
+  return r.json();
+}
+
+// 只通知後端切換查表。切換模型不等待網路，也不要求 Ollama 載入或卸載模型。
+export function notifyOllamaSelection(previous, current) {
+  if (previous === current) return;
+  fetch("/api/ollama/selection", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ previous, current }),
+  }).catch(() => {});
+}
+
 // 把 Ollama 模型卸載後用聊天的 num_ctx 重新載入；回傳 {seconds, size, size_vram, ...}
 export async function reloadOllamaModel(model, numCtx) {
   const r = await fetch("/api/ollama/reload", {
@@ -523,10 +540,11 @@ export async function fetchHealth() {
 }
 
 // 手動 /image 後備
-export async function generateImage(prompt, imageSettings) {
+export async function generateImage(prompt, imageSettings, signal) {
   const r = await fetch("/api/generate-image", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
+    signal,
     body: JSON.stringify({ prompt, image_settings: imageSettings }),
   });
   if (!r.ok) {
@@ -564,6 +582,7 @@ export function streamChat(
     engine,
     effort,
     skill,
+    agentConfig,
     conversationId,
     messageId,
   },
@@ -588,6 +607,7 @@ export function streamChat(
         engine,
         effort,
         skill,
+        agent_config: agentConfig?.enabled ? agentConfig : undefined,
         conversation_id: conversationId,
         message_id: messageId,
       }),
@@ -608,8 +628,20 @@ export async function getChatRun(convId) {
   return r.json();
 }
 
-export async function cancelChatRun(convId) {
-  const r = await fetch(`/api/chat/runs/${encodeURIComponent(convId)}/cancel`, { method: "POST" });
+export async function sendRunInput(id, messageId, text, questionId) {
+  const r = await fetch(`/api/chat/runs/${encodeURIComponent(id)}/input`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ message_id: messageId, text, question_id: questionId }),
+  });
+  if (!r.ok) {
+    const detail = (await r.json().catch(() => ({}))).detail;
+    throw new Error(typeof detail === "string" ? detail : `HTTP ${r.status}`);
+  }
+}
+
+export async function cancelChatRun(convId, messageId) {
+  const query = messageId ? `?message_id=${encodeURIComponent(messageId)}` : "";
+  const r = await fetch(`/api/chat/runs/${encodeURIComponent(convId)}/cancel${query}`, { method: "POST" });
   if (!r.ok) throw new Error(`伺服器錯誤 (${r.status})`);
   return r.json();
 }

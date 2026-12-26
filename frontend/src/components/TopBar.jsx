@@ -6,6 +6,7 @@ import {
   Wand2,
   Globe,
   Combine,
+  Eraser,
   Loader2,
   History,
   Layers,
@@ -18,7 +19,7 @@ import {
   Check,
   AlertCircle,
 } from "lucide-react";
-import { useChat, activeChatModel, skillSelection, SKILL_MODES } from "../store/chat";
+import { useChat, contextMessages, hasRuns, useConversationSettings, activeChatModel, skillSelection, SKILL_MODES } from "../store/chat";
 import { useT } from "../i18n";
 import { navigate } from "../Root";
 
@@ -33,18 +34,21 @@ export default function TopBar({
 }) {
   const t = useT();
   const models = useChat((s) => s.models);
-  const settings = useChat((s) => s.settings);
+  const settings = useConversationSettings();
   const setSettings = useChat((s) => s.setSettings);
   const features = useChat((s) => s.features);
   const skills = useChat((s) => s.skills);
   const setEngine = useChat((s) => s.setEngine);
   const health = useChat((s) => s.health);
-  const usage = useChat((s) => s.usage);
+  const usage = useChat((s) => s.sessions[s.currentId]?.usage);
+  const busy = useChat((s) => !!s.sessions[s.currentId]?.run);
+  const resetContext = useChat((s) => s.resetContext);
   const compact = useChat((s) => s.compact);
   const compacting = useChat((s) => s.compacting); // 正在壓縮的對話 id（同時只壓縮一則）
   const setConversationModel = useChat((s) => s.setConversationModel);
   const currentConversation = useChat((s) => s.currentConversation());
   const compactingHere = !!compacting && compacting === currentConversation?.id;
+  const contextSize = contextMessages(currentConversation?.messages).length;
 
   // 對話沿用自己的 model；變更時同步到對話與全域預設。
   // 若對話的 model 不在目前引擎的清單中（例如切換引擎後），退回全域預設。
@@ -67,7 +71,7 @@ export default function TopBar({
   const skillTitle = modeLabel || skillNames.join(", ");
 
   const onChangeModel = (name) => {
-    setSettings({ chatModel: name });
+    setSettings({ chatModel: name }, activeModel);
     // 直接改對話的模型（存回後端；存檔衝突時在最新版上重新套用）
     if (currentConversation) setConversationModel(name);
   };
@@ -176,10 +180,17 @@ export default function TopBar({
           total={usage.num_ctx || settings.numCtx}
         />
       )}
-      {(currentConversation?.messages?.length || 0) >= 3 && (
+      {contextSize > 0 && (
+        <button title={t("resetContext")} disabled={busy || compactingHere}
+          onClick={() => { if (window.confirm(t("resetConfirm"))) resetContext(); }}
+          className="rounded-lg p-2 text-gray-400 hover:bg-ink-750 disabled:opacity-40">
+          <Eraser size={16} />
+        </button>
+      )}
+      {contextSize >= 3 && (
         <button
           onClick={() => compact()}
-          disabled={!!compacting}
+          disabled={!!compacting || busy}
           title={t("compactHint")}
           className="flex shrink-0 items-center gap-1.5 rounded-lg border border-ink-600 px-2.5 py-1.5 text-xs text-gray-300 hover:bg-ink-750 disabled:opacity-60"
         >
@@ -290,7 +301,7 @@ function ModelReloadButton({ model }) {
   const t = useT();
   const state = useChat((s) => s.modelReload);
   const reloadModel = useChat((s) => s.reloadModel);
-  const blocked = useChat((s) => s.streaming || s.compacting);
+  const blocked = useChat((s) => hasRuns(s) || s.compacting);
   const status = state?.status;
 
   useEffect(() => {

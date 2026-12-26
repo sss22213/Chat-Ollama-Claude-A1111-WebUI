@@ -12,7 +12,7 @@ import { copyText } from "../lib/clipboard";
 export default function CandidateCards({ group }) {
   const t = useT();
   const sendMessage = useChat((s) => s.sendMessage);
-  const streaming = useChat((s) => s.streaming);
+  const streaming = useChat((s) => !!s.sessions[s.currentId]?.run);
   const [copied, setCopied] = useState(null);
   const [showNsfw, setShowNsfw] = useState(true); // 預設直接顯示 NSFW（不模糊），按鈕可切換隱藏
   const items = group?.items || [];

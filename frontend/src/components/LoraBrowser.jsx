@@ -62,7 +62,7 @@ const loadFilters = () => {
 // onGenerate={null} 可隱藏「直接生成」。
 export default function LoraBrowser({ onClose, onInsert, onGenerate }) {
   const t = useT();
-  const streaming = useChat((s) => s.streaming);
+  const streaming = useChat((s) => !!s.sessions[s.currentId]?.run);
   const insertComposer = useChat((s) => s.insertComposer);
   const generateLora = useChat((s) => s.generateLora);
   const showGenerate = onGenerate !== null;

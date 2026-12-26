@@ -171,8 +171,8 @@ conversation. You can also switch the AI engine between **Ollama**, your logged-
   summarizes older messages while keeping the latest exchange, and an optional
   **auto compact** (Settings) that does it for you once usage crosses a threshold.
   Compacting is tied to the conversation it was started in: switching to another chat
-  while the summary is being written does not touch that other chat, and messages sent
-  while compacting are kept after the summary and the last exchange. Auto compact only
+  while the summary is being written leaves that other chat unchanged. The composer waits
+  for compaction to finish before accepting a new message in that conversation. Auto compact only
   looks at the reply that just finished and compacts that conversation, even if you have
   switched away meanwhile.
 - 🔁 **Replies run on the server** — close the page, reload, or lose the connection and the reply
@@ -503,14 +503,28 @@ The top-bar selector switches the **AI engine**:
   not take as a string (Qwen3.8's default `xhigh`) is sent as `think: true`, so the template uses
   its own default; a setting the selected model lacks is replaced by its nearest level instead of
   a value the template would reject. Models without levels keep the thinking on / off switch.
-  **Lookup-table models on a hard disk** (Qwen4 and similar): these GGUFs keep a large table
-  (`per_layer_token_embd.weight`, 13.4 GiB for Qwen4 35B) in the model file, and Ollama reads it from
-  the memory-mapped file for every token. Until that part of the file is in the page cache, each
-  token waits for the disk, so a reply can start minutes late when the models are on an HDD. Set
-  `OLLAMA_MODELS_DIR` in `.env` to Ollama's `models` folder (mounted read-only) and the app reads
-  that byte range sequentially before it sends the chat to Ollama (about 200 MB/s on an HDD, a bit
-  over a minute for Qwen4), showing the progress in the chat. Nothing is read when the table is
-  already in memory, when the file is on an SSD, or when the model has no such table.
+  **Lookup-table models on a hard disk** such as Qwen4 can keep their large
+  `per_layer_token_embd.weight` table in system RAM. On 64-bit Linux, point
+  `OLLAMA_MODELS_DIR` in `.env` at the same physical `models` directory Ollama uses.
+  The backend mounts it read-only and checks Ollama's `/api/ps` every three seconds.
+  When a model appears, a background worker maps its GGUF lookup tables of at least
+  1 GiB combined with read-only shared `mmap`. It calls `mlock` in batches to read
+  and lock the pages once. This never starts an inference or loads a model. Chats
+  can proceed immediately, though the first reply on a cold disk can still be slow.
+  Conversations and aliases share a mapping per file. Switching models or engines
+  releases the old mapping after its last active chat finishes. Unloading the model,
+  restarting the backend or losing contact with Ollama for 30 seconds also releases it.
+  After `munlock` and `munmap`, Linux may keep those pages in its reclaimable disk cache.
+
+  Compose sets a 15 GiB lock limit for the backend. Adjust `OLLAMA_MEMLOCK_BYTES` in
+  `.env` and recreate the backend container to change it. The worker checks for 2 GiB
+  of available RAM beyond the requested lock. If memory or the lock limit is insufficient,
+  it releases any partial lock and leaves normal Ollama reads in place. If an older
+  model still holds the lock budget, the worker can check the budget again when that
+  model is released, provided it has yet to start reading the new table.
+  Check `GET /api/ollama/lookup` for the effective limit, model names, locked bytes and
+  state (`pending`, `locking`, `locked`, `small` or `fallback` with a reason).
+  Leave `OLLAMA_MODELS_DIR` unset to disable this feature.
 - **Claude CLI** — uses your **already-logged-in `claude` (Claude Code)**. The CLI is launched
   with `--tools ""` (all built-in tools disabled, so Claude never touches the backend
   filesystem) and with the app's MCP gateway attached for this conversation only
@@ -710,6 +724,57 @@ the prompt. To limit the picker, set `GEMINI_MODELS=gemini-4-neon,gemini-4-carbo
 | `gemini-pro-orchestrator-neon` | Orchestrator (Neon) | — |
 | `gemini-pro-orchestrator` | Orchestrator (Carbon) | — |
 
+## Working with conversations
+
+Open **Chat tools** above the message box to start a chat, branch from the latest
+message, reset the current context or configure subagents. The panel also explains
+how to steer, queue, scroll and answer questions during a reply. For Ollama models
+it shows the current lookup table status and the amount of RAM actually locked.
+
+- **New chat** opens an empty context with its own input, attachments and usage meter.
+  Switch back to find an unsent draft. Scroll up during a reply to read earlier messages,
+  even while previews and galleries arrive. Scroll to the bottom or click the down arrow
+  to follow updates again.
+- **Reset context** (eraser in the toolbar) keeps the transcript on screen and adds a divider.
+  Future model requests, image numbering, automatic skill selection and summaries start after
+  that divider. Reset also clears the draft, pending attachments and queue for this conversation.
+  It keeps the current settings and leaves the loaded model alone.
+- **Branch chat** under a message copies the active context through that message to a new
+  conversation. Choose the model and which attachments, image metadata, system prompt,
+  skills and image settings to keep. Generated files are referenced by URL. The metadata
+  checkbox only controls stored image parameters, so prompts typed in chat remain in the
+  transcript. **Text summary only** calls the selected model to create a text-only branch.
+- **Parallel chats** can run in one tab. The sidebar shows activity, generation percentage,
+  pending questions, errors and unread completions. Switch chats to send or stop a different
+  task. Actual processing speed and concurrency depend on the connected services.
+- **Add to queue** is the default send action during a reply. Reorder, edit or remove items
+  above the input. Each queued message keeps the engine, model and settings selected when
+  it was queued, and receives the completed conversation history when dispatched. A stop or
+  error pauses the queue until you resume it. Drafts and queued messages live in the tab
+  and are lost on reload or close. Submitted chat runs continue on the backend.
+- **Steer** sends a text correction to the current chat run. The new instruction applies at
+  the next model or tool boundary. Work already performed by a tool cannot be undone.
+  Direct `/image` and `/workflow` commands support queuing only.
+- **Questions** appear above the composer. Pick an option or type an answer and send.
+  The `ask_user` tool pauses the run and its timeout. A reply ending in a question mark
+  can also trigger a pause. If the question was rhetorical, use **Stop** to end the turn.
+  Reloading reconnects to the pending question while the backend is still running.
+  CLI engines start a fresh invocation with the conversation and answer when resuming.
+
+### Optional subagents
+
+Enable **Settings → Subagents** on this device to let a tool-capable model use
+`spawn_agent`, `list_agents`, `send_message`, `wait_agent` and `stop_agent`. Each child
+gets the task supplied by the parent and its own follow-up history. The parent can use
+its own model or the configured target model. Delegation can send task content to another
+provider, incur charges or increase GPU use. It is off by default.
+
+A reply can create up to four children, with one to four working concurrently (default two).
+The limit is twelve delegated tasks including follow-ups per reply and five minutes per
+child request. Web access requires both web search and the agent web toggle. Children
+receive no WebUI image, skill or delegation tools. The conversation shows their status
+and results. Finishing or cancelling the parent stops unfinished children.
+
 ## Replies keep running
 
 A chat reply belongs to the backend, not to the browser tab (`backend/chat_runs.py`):
@@ -736,7 +801,7 @@ A chat reply belongs to the backend, not to the browser tab (`backend/chat_runs.
 - **Stop** tells the backend to stop; what was written so far stays. Deleting the conversation
   stops its reply too.
 - One reply at a time per conversation. `CHAT_RUN_TIMEOUT` (default 7200 s) stops a reply nobody
-  is around to stop.
+  is around to stop. Time spent waiting for your answer is excluded.
 - Jobs live in the backend's memory: restarting or rebuilding the backend ends them. The saved
   part stays and the reply is marked as cut off.
 
@@ -1217,9 +1282,10 @@ that paragraph; older messages without `at` show their images at the end as befo
 | `backend/errors.py` | turns httpx/engine exceptions into readable error messages (which host timed out, HTTP status + body) |
 | `backend/chat.py` | agentic tool loop (no round cap; stuck detection; "draw the scene you just wrote" and "you said it was done but called no tool" reminders; numbered conversation images for tools that pick images); Claude / Codex / Gemini run with the MCP gateway attached, merging the CLI stream with the gateway's UI events |
 | `backend/tools.py` | tool schemas: `generate_image` / `edit_image` / `read_png_info` / `web_search` / `fetch_url`; model-written tags are de-duplicated (no count or length cap) |
+| `backend/chat_agents.py` | Chat control tool schemas and isolated, bounded child tasks |
 | `backend/chat_runs.py` | Chat replies as background jobs: one per conversation, builds and saves the reply from its events, lets pages attach (current content, then live events), stop, time limit |
 | `backend/ollama_client.py` | Ollama engine (chat stream, models, capabilities, context length, per-model reasoning effort levels read from the chat template, thinking switch with automatic no-thinking retry + user notices, unload / reload a model with the chat's `num_ctx`) |
-| `backend/ollama_warm.py` | Lookup-table models (Qwen4): finds the `token_embd` tensors in the GGUF header, estimates whether they are in the page cache, and reads them into memory before the chat is sent to Ollama |
+| `backend/ollama_warm.py` | Tracks loaded Ollama models and shares background `mmap` + `mlock` of large GGUF lookup tables across chats, unlocking on unload or switch |
 | `backend/claude_client.py` | Claude CLI engine (subprocess `claude -p` stream-json; tools via native MCP: `--mcp-config` with the gateway session) |
 | `backend/gemini_client.py` | Gemini via Antigravity CLI (`agy models` and `agy acp`), with image input, streamed responses and per-session MCP |
 | `backend/codex_client.py` | OpenAI Codex CLI engine (subprocess `codex exec --json`; chat + vision via `-i`; tools via native MCP, built-in tools off) |
@@ -1316,6 +1382,22 @@ networks:
 - On Claude, Codex and Gemini, enabling web search exposes the WebUI search tools through MCP.
 
 ## Development
+
+### Offline chat checks
+
+With the backend virtual environment and frontend dependencies installed, run these
+commands from the repository root. The browser check requires Playwright Chromium
+(install once with `cd frontend && npx playwright install chromium`). It starts a temporary
+backend and Vite instance, uses a temporary database, simulates chat events and disables
+browser GPU acceleration.
+
+```bash
+backend/.venv/bin/python -m unittest discover -s tests
+backend/.venv/bin/python tests/browser_chat.py
+(cd frontend && npm run build)
+```
+
+### Contributors
 
 This project is a **human + AI collaboration**. The human developer drove the goals,
 product decisions, the local Ollama / A1111 / Claude setup, and review; **Anthropic's

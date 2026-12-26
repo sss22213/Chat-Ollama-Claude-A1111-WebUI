@@ -1,4 +1,4 @@
-import { Plus, MessageSquare, Trash2, PanelLeftClose } from "lucide-react";
+import { Plus, MessageSquare, Trash2, PanelLeftClose, Brain, Loader2, Wrench, MessageCircleQuestion, CircleCheck, CircleAlert, Images, Globe } from "lucide-react";
 import { useChat } from "../store/chat";
 import { useT } from "../i18n";
 
@@ -70,8 +70,7 @@ export default function Sidebar({ open, onClose }) {
                 c.id === currentId ? "bg-ink-700" : "hover:bg-ink-750"
               }`}
             >
-              <MessageSquare size={15} className="shrink-0 text-gray-400" />
-              <span className="flex-1 truncate">{c.title || t("newChat")}</span>
+              <ConversationStatus convo={c} />
               <button
                 onClick={(e) => {
                   e.stopPropagation();
@@ -92,4 +91,55 @@ export default function Sidebar({ open, onClose }) {
       </aside>
     </>
   );
+}
+
+function ConversationStatus({ convo }) {
+  const t = useT();
+  const session = useChat((s) => s.sessions[convo.id]);
+  const run = session?.run;
+  const m = (run?.msgId && convo.messages?.find((x) => x.id === run.msgId)) || convo.messages?.at(-1);
+  let Icon = MessageSquare;
+  let label = "";
+  let color = "text-gray-400";
+  let pct = "";
+  if (m?.question && run) {
+    Icon = MessageCircleQuestion;
+    color = "text-amber-300";
+    label = t("waiting");
+  } else if (run) {
+    color = "text-emerald-300 animate-pulse";
+    if (m?.toolRunning) {
+      const image = !m.toolName || ["generate_image", "edit_image"].includes(m.toolName);
+      Icon = image ? Images : ["web_search", "fetch_url"].includes(m.toolName) ? Globe : Wrench;
+      if (image && m.progress) pct = Math.round(m.progress.value * 100) + "%";
+      label = image ? t("generating") : m.toolName;
+    } else if (m?.content && m.status === "streaming" && m.phase !== "thinking") {
+      Icon = Loader2;
+      color = "text-emerald-300 animate-spin";
+      label = t("writing");
+    } else {
+      Icon = Brain;
+      label = t("thinkingDots");
+    }
+  } else if (m?.error || m?.interrupted) {
+    Icon = CircleAlert;
+    color = "text-red-400";
+    label = m.error || t("replyInterrupted");
+  } else if (session?.unread) {
+    Icon = CircleCheck;
+    color = "text-sky-300";
+    label = t("unread");
+  }
+  const agents = m?.agents?.filter((a) => a.state === "running").length;
+  return <>
+    <span title={label} aria-label={label || undefined} className="shrink-0"><Icon size={15} className={color} /></span>
+    <span className="min-w-0 flex-1">
+      <span className="block truncate">{convo.title || t("newChat")}</span>
+      {run && label && <span className={`block truncate text-xs ${m?.question ? "text-amber-300" : "text-emerald-300"}`}>
+        {label}{pct && " · " + pct}
+      </span>}
+    </span>
+    {!!agents && <span title={t("agents")} className="text-xs text-violet-300">×{agents}</span>}
+    {!!session?.queue.length && <span title={t("queued")} className="text-xs text-sky-300">+{session.queue.length}</span>}
+  </>;
 }

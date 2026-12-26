@@ -4,17 +4,18 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextlib
 import os
 import re
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 import threading
 
@@ -40,6 +41,7 @@ import tool_gateway
 import lora_refs
 import loras
 import ollama_client
+import ollama_warm
 import prompt_history_store
 import settings_store
 import skills_store
@@ -55,7 +57,17 @@ for _noisy in ("httpx", "httpcore"):
     logging.getLogger(_noisy).setLevel(logging.WARNING)
 log = logging.getLogger("webui")
 
-app = FastAPI(title="Chat + Ollama + A1111 WebUI")
+
+@contextlib.asynccontextmanager
+async def lifespan(app: FastAPI):
+    await ollama_warm.manager.start()
+    try:
+        yield
+    finally:
+        await ollama_warm.manager.close()
+
+
+app = FastAPI(title="Chat + Ollama + A1111 WebUI", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -92,7 +104,16 @@ async def serve_image(filename: str):
     return FileResponse(fp)
 
 
+class AgentConfig(BaseModel):
+    enabled: bool = False
+    engine: Literal["ollama", "strata", "codex", "gemini", "claude_cli"] | None = None
+    model: str = ""
+    web: bool = False
+    parallel: int = Field(default=2, ge=1, le=4)
+
+
 class ChatRequest(BaseModel):
+    agent_config: AgentConfig | None = None
     model: str
     messages: list[dict[str, Any]]
     tools_enabled: bool = True
@@ -143,6 +164,22 @@ async def models(engine: str = "ollama", refresh: bool = False) -> list[dict[str
         raise HTTPException(502, f"無法連線 Ollama：{describe(e)}")
 
 
+class OllamaSelection(BaseModel):
+    previous: str = ""
+    current: str = ""
+
+
+@app.post("/api/ollama/selection")
+async def ollama_selection(req: OllamaSelection) -> dict[str, bool]:
+    ollama_warm.manager.switch(req.previous, req.current)
+    return {"ok": True}
+
+
+@app.get("/api/ollama/lookup")
+async def ollama_lookup() -> dict[str, Any]:
+    return ollama_warm.manager.status()
+
+
 class OllamaReloadRequest(BaseModel):
     model: str
     # 跟聊天送的 num_ctx 一樣，載入後第一次聊天才不會再重載
@@ -153,7 +190,8 @@ class OllamaReloadRequest(BaseModel):
 async def ollama_reload(req: OllamaReloadRequest) -> dict[str, Any]:
     """把 Ollama 模型從記憶體卸載後重新載入。"""
     try:
-        return await ollama_client.reload_model(req.model, req.num_ctx)
+        with ollama_warm.manager.reloading(req.model):
+            return await ollama_client.reload_model(req.model, req.num_ctx)
     except Exception as e:
         # 前綴「重新載入失敗」由前端依語言加上
         raise HTTPException(502, describe(e))
@@ -894,7 +932,17 @@ def skills_delete(slug: str) -> dict[str, bool]:
 
 @app.post("/api/chat")
 async def chat(req: ChatRequest) -> StreamingResponse:
+    run = None
+    if req.conversation_id and req.message_id:
+        run = chat_runs.ChatRun(req.conversation_id, req.message_id)
+        if req.agent_config and req.agent_config.enabled:
+            from chat_agents import AgentPool
+            cfg = req.agent_config
+            target = (cfg.engine, cfg.model) if cfg.engine and cfg.model else (req.engine, req.model)
+            run.agents = AgentPool(run.emit, (req.engine, req.model), target, cfg.parallel,
+                                   req.web_enabled and cfg.web, req.num_ctx)
     stream = chat_mod.run_chat(
+        control=run,
         model=req.model,
         messages=req.messages,
         tools_enabled=req.tools_enabled,
@@ -907,10 +955,12 @@ async def chat(req: ChatRequest) -> StreamingResponse:
         effort=req.effort,
         skill=req.skill,
     )
+    if req.engine == "ollama":
+        stream = ollama_warm.manager.track(req.model, stream)
     if not (req.conversation_id and req.message_id):
         return _chat_stream(stream)  # 舊版前端（分頁還沒重新整理）：跟著連線走
     try:
-        run = chat_runs.start(req.conversation_id, req.message_id, stream)
+        run = chat_runs.start(req.conversation_id, req.message_id, stream, run=run)
     except chat_runs.Busy:
         raise HTTPException(409, "這個對話還在回覆中")
     return _chat_stream(chat_runs.follow(run))
@@ -940,9 +990,32 @@ async def chat_run_stream(conv_id: str) -> StreamingResponse:
     return _chat_stream(chat_runs.follow(run, snapshot=True))
 
 
+class RunInput(BaseModel):
+    message_id: str
+    text: str = Field(min_length=1, max_length=32000)
+    question_id: str | None = None
+
+
+@app.post("/api/chat/runs/{conv_id}/input")
+async def chat_run_input(conv_id: str, req: RunInput) -> dict[str, bool]:
+    run = chat_runs.get(conv_id)
+    if not run:
+        raise HTTPException(409, "這個回覆已結束，請另送新訊息")
+    try:
+        run.submit(req.message_id, req.text.strip(), req.question_id)
+    except ValueError as e:
+        raise HTTPException(409, str(e)) from e
+    # Include the user's answer even if the next model step stays quiet for a long time.
+    await run.save()
+    return {"ok": True}
+
+
 @app.post("/api/chat/runs/{conv_id}/cancel")
-def chat_run_cancel(conv_id: str) -> dict[str, bool]:
+async def chat_run_cancel(conv_id: str, message_id: str | None = None) -> dict[str, bool]:
     """停止回覆（已輸出的部分會留著）。"""
+    run = chat_runs.get(conv_id)
+    if message_id and run and message_id != run.msg_id:
+        raise HTTPException(409, "這個回覆已結束")
     return {"ok": chat_runs.cancel(conv_id)}
 
 
@@ -1315,7 +1388,7 @@ def put_ui_settings(body: dict[str, Any]) -> dict[str, Any]:
 @app.get("/api/conversations")
 def list_conversations() -> list[dict[str, Any]]:
     """側欄用的對話摘要清單（不含 messages）。"""
-    return conversations_store.list_summaries()
+    return [{**c, "running": bool(chat_runs.get(c["id"]))} for c in conversations_store.list_summaries()]
 
 
 @app.get("/api/conversations/{conv_id}")

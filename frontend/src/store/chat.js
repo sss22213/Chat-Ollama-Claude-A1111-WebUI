@@ -3,6 +3,7 @@ import { persist, createJSONStorage } from "zustand/middleware";
 import {
   fetchModels,
   reloadOllamaModel,
+  notifyOllamaSelection,
   fetchSdModels,
   fetchForgeModules,
   fetchSamplers,
@@ -13,6 +14,7 @@ import {
   followChatRun,
   getChatRun,
   cancelChatRun,
+  sendRunInput,
   generateImage,
   compactConversation,
   listConversations,
@@ -28,7 +30,7 @@ import { fetchWorkflows, imagesIn, outputText, runWorkflow } from "../lib/workfl
 
 // engine / chatModel 是「裝置本機」設定，不跨裝置同步：
 // 各裝置可用的引擎與模型不同，同步會導致某裝置切了引擎、其他裝置的模型清單也被換掉。
-const DEVICE_LOCAL_SETTINGS = ["engine", "chatModel"];
+const DEVICE_LOCAL_SETTINGS = ["engine", "chatModel", "agentConfig"];
 // 技能選擇：settings.skills 陣列（相容舊版單一字串 settings.skill）
 export function skillSelection(settings) {
   if (Array.isArray(settings?.skills)) return settings.skills;
@@ -253,6 +255,56 @@ function withMessagePatch(c, msgId, patch) {
   return { ...c, messages: c.messages.map((x) => (x.id === msgId ? { ...x, ...p } : x)) };
 }
 
+// 本機工作狀態不放在 conversation 裡，避免把草稿、控制器或未送出的圖片存回伺服器。
+const emptySession = { text: "", attachments: [], queue: [] };
+export const sessionFor = (st, id = st.currentId) => st.sessions[id] || emptySession;
+export const hasRuns = (st) => Object.values(st.sessions).some((session) => session.run);
+
+export function contextMessages(messages = []) {
+  const boundary = messages.findLastIndex((m) => m.role === "reset");
+  return boundary < 0 ? messages : messages.slice(boundary + 1);
+}
+
+// 中途回覆與引導記在同一則助理訊息裡。送回模型時，按原本的時間順序拆回 user / assistant。
+function expandInputs(m) {
+  if (!m.inputs?.length) return [m];
+  let pos = 0;
+  const out = [];
+  for (const input of m.inputs) {
+    let content = (m.content || "").slice(pos, input.at);
+    if (input.question && !content.trim().endsWith(input.question)) content += "\n" + input.question;
+    if (content) out.push({ role: "assistant", content });
+    out.push({ role: "user", content: input.text });
+    pos = input.at;
+  }
+  out.push({ ...m, content: (m.content || "").slice(pos) });
+  return out;
+}
+
+function conversationSettings(st, c = st.currentConversation()) {
+  return mergePreferences(st.settings, c?.preferences);
+}
+
+function mergePreferences(settings, preferences) {
+  if (!preferences) return settings;
+  const { systemPrompt, skills, imageSettings } = preferences;
+  return { ...settings, systemPrompt, skills, imageSettings };
+}
+
+// 把送出當下的引擎和模型一起保留。在另一則對話換引擎，不會改變待送訊息的目的地。
+function captureRequest(st, conversation = st.currentConversation()) {
+  const settings = conversationSettings(st, conversation);
+  const model = activeChatModel(st, conversation);
+  const meta = st.models.find((m) => m.name === model);
+  return { settings, model, canTools: !!meta?.supports_tools, supported: meta?.efforts };
+}
+
+export function useConversationSettings() {
+  const settings = useChat((s) => s.settings);
+  const preferences = useChat((s) => s.currentConversation()?.preferences);
+  return mergePreferences(settings, preferences);
+}
+
 export const useChat = create(
   persist(
     (set, get) => ({
@@ -288,38 +340,35 @@ export const useChat = create(
       features: { promptHistory: false }, // 後端可用的選用功能（依掛載/設定而定）
       skills: [], // 後端掃到的技能清單 [{slug,name,description,...}]
       health: { ollama: true, a1111: true },
-      streaming: false,
-      _abort: null,
-      _run: null, // 正在看的後端回覆 {convId, msgId}（回覆在後端跑，這裡只是接著看）
-      _resuming: null, // 正在確認哪個對話的回覆還在不在跑
+      sessions: {},
+      _local(id, patch) {
+        if (!id || _deleted.has(id) || !get().conversations.some((c) => c.id === id)) return;
+        set((st) => {
+          const session = sessionFor(st, id);
+          return { sessions: { ...st.sessions, [id]: { ...session, ...(typeof patch === "function" ? patch(session) : patch) } } };
+        });
+      },
+      _forgetSession(id) {
+        const sessions = { ...get().sessions };
+        const session = sessions[id];
+        delete sessions[id];
+        set({ sessions });
+        session?.run?.abort?.abort();
+      },
       _convosLoaded: false, // 已從後端載過對話清單（之後才做跨裝置刷新）
-      _lastRefresh: 0,
-      attachments: [], // 待送出的附件圖 [{id, dataUrl}]
-      usage: null, // {prompt_tokens, num_ctx} 上一輪 context 用量
       compacting: null, // 正在壓縮的對話 id
-      syncNotice: null, // 存檔沒存成功的提示 {kind: deleted（別處刪了）| failed, title}（顯示在輸入框上方）
       modelReload: null, // 模型重新載入的狀態 {status: busy|done|error, ...}
-      composerDraft: null, // 要塞進輸入框的草稿（如「套用歷史」帶入 prompt，會「取代」輸入框內容）
-      composerInsert: null, // 要「附加」到輸入框的片段（如 LoRA 瀏覽器帶入 tag，保留已輸入內容）
 
-      // ---- 附件（上傳/重繪共用）----
-      // dataUrl：縮圖後（給預覽/vision/img2img、會持久化）；
-      // original：未經縮圖的原圖（給 PNG Info 讀 metadata，僅 runtime、不持久化）。
-      addAttachment(dataUrl, original) {
-        set((st) => ({
-          attachments: [
-            ...st.attachments,
-            { id: uid(), dataUrl, original: original || dataUrl },
-          ],
+      addAttachment(dataUrl, original, id = get().currentId) {
+        get()._local(id, (s) => ({
+          attachments: [...s.attachments, { id: uid(), dataUrl, original: original || dataUrl }],
         }));
       },
       removeAttachment(id) {
-        set((st) => ({
-          attachments: st.attachments.filter((a) => a.id !== id),
-        }));
+        get()._local(get().currentId, (s) => ({ attachments: s.attachments.filter((a) => a.id !== id) }));
       },
       clearAttachments() {
-        set({ attachments: [] });
+        get()._local(get().currentId, { attachments: [] });
       },
 
       // ---- 初始化：抓資源 ----
@@ -446,17 +495,22 @@ export const useChat = create(
         }
         localStorage.setItem(MIGRATED_KEY, "1");
 
+        // React StrictMode 可能併發初始化兩次，先完成的那次已開始接收事件。
+        if (get()._convosLoaded) return;
         // summary → 對話物件（messages: undefined 代表尚未載入）
-        const conversations = summaries.map((sm) => ({
+        const conversations = summaries.map(({ running, ...sm }) => ({
           ...sm,
           messages: undefined,
         }));
         let currentId = get().currentId;
         if (!conversations.some((c) => c.id === currentId)) {
-          currentId = conversations[0]?.id || null;
+          if (currentId && (get().blankId === currentId || get().currentConversation()?.messages?.length === 0)) {
+            conversations.unshift({ ...newConversation(get().settings.chatModel), id: currentId });
+          } else currentId = conversations[0]?.id || null;
         }
-        set({ conversations, currentId, _convosLoaded: true, _lastRefresh: Date.now() });
+        set({ conversations, currentId, _convosLoaded: true, blankId: null });
 
+        get()._watchBackground(summaries);
         if (conversations.length === 0) {
           get().createConversation();
         } else if (currentId) {
@@ -467,22 +521,23 @@ export const useChat = create(
       // 跨裝置同步：重抓後端摘要清單並合併到本機狀態。
       // - 後端較新的對話（updated_at 比本機大）丟掉本機快取的 messages，下次顯示時重新載入
       // - 後端已刪的對話移除；尚未存到後端的新對話（本機才有）保留在最上面
-      // - 串流 / 壓縮中不做，避免覆蓋進行中的對話
+      // - 保留正在執行或存檔的對話，其他可獨立刷新
       async refreshConversations() {
-        if (!get()._convosLoaded || get().streaming || get().compacting) return false;
+        if (!get()._convosLoaded) return false;
         let summaries;
         try {
           summaries = await listConversations();
         } catch {
           return false; // 後端連不上：維持現狀
         }
-        set({ _lastRefresh: Date.now() });
         const local = get().conversations;
         const localById = new Map(local.map((c) => [c.id, c]));
         const serverIds = new Set(summaries.map((sm) => sm.id));
-        const merged = summaries.map((sm) => {
+        const busy = (id) => sessionFor(get(), id).run || get().compacting === id || _saving.has(id);
+        const merged = summaries.filter((sm) => !_deleted.has(sm.id)).map(({ running, ...sm }) => {
           const loc = localById.get(sm.id);
           if (!loc) return { ...sm, messages: undefined };
+          if (busy(sm.id) || (loc.updated_at || 0) > sm.updated_at) return loc;
           const stale =
             Array.isArray(loc.messages) &&
             (sm.updated_at || 0) > (loc.updated_at || 0) + 1e-6;
@@ -491,19 +546,28 @@ export const useChat = create(
             : { ...loc, title: sm.title ?? loc.title, updated_at: sm.updated_at };
         });
         // 本機才有：還沒同步過（沒有 updated_at）的對話保留；曾在後端、現在不見＝別的裝置刪了
-        const localOnly = local.filter((c) => !serverIds.has(c.id) && !c.updated_at);
+        const localOnly = local.filter((c) => !serverIds.has(c.id) && (!c.updated_at || busy(c.id)));
         const conversations = [...localOnly, ...merged];
         let currentId = get().currentId;
         if (!conversations.some((c) => c.id === currentId)) {
           currentId = conversations[0]?.id || null;
         }
         set({ conversations, currentId });
+        for (const c of local) if (!serverIds.has(c.id) && c.updated_at && !busy(c.id)) get()._forgetSession(c.id);
+        get()._watchBackground(summaries);
         if (conversations.length === 0) get().createConversation();
         else if (currentId) {
           get()._ensureLoaded(currentId);
           get()._resumeRun(currentId);
         }
         return true;
+      },
+
+      _watchBackground(summaries) {
+        for (const c of summaries) {
+          if (!c.running || c.id === get().currentId || sessionFor(get(), c.id).run) continue;
+          get()._ensureLoaded(c.id).then(() => get()._resumeRun(c.id));
+        }
       },
 
       // 確保某對話的 messages 已從後端載入（messages 為陣列即視為已載入）
@@ -514,7 +578,7 @@ export const useChat = create(
           const full = await getConversation(id);
           set((st) => ({
             conversations: st.conversations.map((x) =>
-              x.id === id ? { ...x, ...full, messages: full.messages || [] } : x
+              x.id === id && !Array.isArray(x.messages) ? { ...x, ...full, messages: full.messages || [] } : x
             ),
           }));
           if (id === get().currentId) get()._resumeRun(id);
@@ -522,7 +586,7 @@ export const useChat = create(
           // 載入失敗：標記為空陣列避免無限重試
           set((st) => ({
             conversations: st.conversations.map((x) =>
-              x.id === id ? { ...x, messages: [] } : x
+              x.id === id && !Array.isArray(x.messages) ? { ...x, messages: [] } : x
             ),
           }));
         }
@@ -555,7 +619,10 @@ export const useChat = create(
             get()._adoptServer(id, stored); // 記下後端版本，refreshConversations 與下次存檔才知道看過哪一版
             return null;
           } catch (e) {
-            if (e.status !== 409) return e; // 連不上等：本機留著，下次存檔會一起帶上
+            if (e.status !== 409) {
+              get()._local(id, { syncNotice: { kind: "failed", title: c.title } });
+              return e;
+            }
             if (!e.current) {
               get()._dropConversation(id);
               return e;
@@ -569,14 +636,14 @@ export const useChat = create(
             base = e.current.updated_at ?? null;
           }
         }
-        set({ syncNotice: { kind: "failed", title: c.title } });
+        get()._local(id, { syncNotice: { kind: "failed", title: c.title } });
         return new Error("對話在別處一直有更新，沒有存成功");
       },
 
       // 本機換成後端存好的版本。本機比後端新的訊息留本機的：正在看的回覆（後端每 3 秒才存一次）、
       // 還沒存的（/image、/workflow 進行中）
       _adoptServer(id, stored) {
-        const run = get()._run;
+        const run = sessionFor(get(), id).run;
         const mine = (mid) => (run?.convId === id && run.msgId === mid) || _unsaved.has(mid);
         set((st) => ({
           conversations: st.conversations.map((c) => {
@@ -596,13 +663,15 @@ export const useChat = create(
       _dropConversation(id) {
         const gone = get().conversations.find((c) => c.id === id);
         if (!gone) return;
+        get()._forgetSession(id);
         set((st) => {
           const conversations = st.conversations.filter((c) => c.id !== id);
           const currentId = st.currentId === id ? conversations[0]?.id || null : st.currentId;
-          return { conversations, currentId, syncNotice: { kind: "deleted", title: gone.title } };
+          return { conversations, currentId };
         });
         if (get().conversations.length === 0) get().createConversation();
         else get()._ensureLoaded(get().currentId);
+        get()._local(get().currentId, { syncNotice: { kind: "deleted", title: gone.title } });
       },
 
       // 後端回覆存了一次（prev → next）：本機的版本就是 prev 的話，新版本的內容本機都有了（存檔前的事件
@@ -630,7 +699,7 @@ export const useChat = create(
         const st = get();
         if (st.settings.engine !== "ollama" || st.modelReload?.status === "busy") return;
         // 串流/壓縮中卸載模型會打斷那次請求
-        if (st.streaming || st.compacting) return;
+        if (hasRuns(st) || st.compacting) return;
         set({ modelReload: { status: "busy", model } });
         try {
           const models = await fetchModels("ollama", true);
@@ -649,10 +718,14 @@ export const useChat = create(
       // 切換 AI 引擎（ollama / claude_cli / codex / gemini / strata）：重抓該引擎的模型清單並選預設
       async setEngine(engine) {
         if (engine === get().settings.engine) return;
+        if (get().settings.engine === "ollama") {
+          notifyOllamaSelection(activeChatModel(get(), get().currentConversation()), "");
+        }
+        const id = get().currentId;
+        get()._local(id, { usage: null });
         set((st) => ({
           settings: { ...st.settings, engine, chatModel: "" },
           models: [],
-          usage: null,
         }));
         const models = await fetchModels(engine).catch(() => []);
         if (get().settings.engine !== engine) return;
@@ -662,16 +735,12 @@ export const useChat = create(
           models,
           settings: { ...st.settings, chatModel: pref },
         }));
+        if (engine === "ollama" && pref) notifyOllamaSelection("", pref);
         // 同步目前對話的模型，讓下拉與送出都用該引擎的有效模型
-        const cur = get().currentConversation();
-        if (cur && pref) {
-          get()._editConversation(cur.id, (c) => (c.model === pref ? null : { ...c, model: pref }));
+        if (id && pref && get().currentId === id) {
+          get()._editConversation(id, (c) => (c.model === pref ? null : { ...c, model: pref }));
         }
         _debouncedSaveSettings(get().settings); // 同步 engine + chatModel 到後端
-      },
-
-      modelSupportsTools(name) {
-        return !!get().models.find((m) => m.name === name)?.supports_tools;
       },
 
       // ---- 對話管理 ----
@@ -682,13 +751,71 @@ export const useChat = create(
           currentId: c.id,
         }));
       },
+      resetContext() {
+        const c = get().currentConversation();
+        if (!c?.messages?.length || sessionFor(get()).run || get().compacting === c.id ||
+            !contextMessages(c.messages).length) return;
+        get()._local(c.id, { usage: null, text: "", attachments: [], queue: [],
+          composerDraft: null, composerInsert: null, inputError: null });
+        const marker = { id: uid(), role: "reset" };
+        _unsaved.add(marker.id);
+        return get()._editConversation(c.id, (cv) => withMessages(cv, [marker]))
+          .finally(() => _unsaved.delete(marker.id));
+      },
+
+      async forkConversation(msgId, options) {
+        const source = get().currentConversation();
+        const through = source.messages.findIndex((m) => m.id === msgId);
+        if (through < 0) return;
+        const settings = conversationSettings(get(), source);
+        const branch = newConversation(options.model);
+        branch.title = options.title.trim() || source.title;
+        branch.preferences = {
+          systemPrompt: options.system ? settings.systemPrompt : "",
+          skills: options.skills ? skillSelection(settings) : [],
+          imageSettings: options.imageSettings ? settings.imageSettings : { ...DEFAULT_IMAGE_SETTINGS },
+        };
+        const history = contextMessages(source.messages.slice(0, through + 1));
+        if (options.summary) {
+          const payload = history.flatMap(expandInputs).map(({ role, content }) => ({ role, content }));
+          const { summary } = await compactConversation(options.model, payload, settings.numCtx, settings.engine, settings.think);
+          if (!summary?.trim()) throw new Error("Empty summary");
+          branch.messages = [{ id: uid(), role: "assistant", compacted: true, status: "done", content: summary }];
+        } else {
+          branch.messages = history.map((m) => {
+            const copy = { ...m, id: uid() };
+            if (!options.uploads) delete copy.attachments;
+            if (!options.generated) {
+              delete copy.images;
+              delete copy.galleries;
+              delete copy.candidates;
+            } else if (!options.prompts) {
+              copy.images = m.images?.map(({ url, at }) => ({ url, at }));
+              delete copy.galleries;
+              delete copy.candidates;
+            }
+            if (!options.skills) {
+              delete copy.skills;
+              delete copy.skillNames;
+            }
+            delete copy.usage;
+            return copy;
+          });
+        }
+        const saved = await putConversation(branch, null);
+        set((st) => ({ conversations: [saved, ...st.conversations.filter((c) => c.id !== saved.id)],
+          currentId: st.currentId === source.id ? saved.id : st.currentId }));
+      },
+
       selectConversation(id) {
         set({ currentId: id });
+        get()._local(id, { unread: false });
         get()._ensureLoaded(id); // 懶載入該對話的訊息
         get()._resumeRun(id); // 已載入過的對話：回覆可能還在跑
       },
       deleteConversation(id) {
         _deleted.add(id);
+        get()._forgetSession(id);
         set((st) => {
           const conversations = st.conversations.filter((c) => c.id !== id);
           let currentId = st.currentId;
@@ -705,22 +832,35 @@ export const useChat = create(
       // 換目前對話的模型（頂端的模型下拉）：存回後端，存檔衝突時在最新版上重新套用
       setConversationModel(name) {
         const id = get().currentId;
+        get()._local(id, { usage: null });
         if (id) get()._editConversation(id, (c) => (c.model === name ? null : { ...c, model: name }));
       },
 
       // ---- 設定 ----（本機即時更新 + debounce 同步到後端）
-      setSettings(patch) {
-        set((st) => ({ settings: { ...st.settings, ...patch } }));
+      setSettings(patch, previousModel = get().settings.chatModel) {
+        if ("chatModel" in patch && get().settings.engine === "ollama") {
+          notifyOllamaSelection(previousModel, patch.chatModel);
+        }
+        const c = get().currentConversation();
+        const global = { ...patch };
+        if (c?.preferences) {
+          const local = {};
+          for (const key of ["systemPrompt", "skills", "imageSettings"]) {
+            if (key in global) {
+              local[key] = global[key];
+              delete global[key];
+            }
+          }
+          if (Object.keys(local).length) get()._editConversation(c.id, (cv) => ({
+            ...cv, preferences: { ...cv.preferences, ...local },
+          }));
+        }
+        if (!Object.keys(global).length) return;
+        set((st) => ({ settings: { ...st.settings, ...global } }));
         _debouncedSaveSettings(get().settings);
       },
       setImageSettings(patch) {
-        set((st) => ({
-          settings: {
-            ...st.settings,
-            imageSettings: { ...st.settings.imageSettings, ...patch },
-          },
-        }));
-        _debouncedSaveSettings(get().settings);
+        get().setSettings({ imageSettings: { ...conversationSettings(get()).imageSettings, ...patch } });
       },
 
       // 內部：更新指定對話（一律用 id，不用「目前對話」：非同步回來時使用者可能已經切走）
@@ -751,13 +891,21 @@ export const useChat = create(
       // 一個事件 → 助理訊息。規則要跟後端 chat_runs.ChatRun.apply 一致（那邊負責存檔，這裡負責即時顯示）
       _applyChatEvent(convId, msgId, e) {
         const patch = (p) => get()._patchMessageIn(convId, msgId, p);
-        if (e.type === "thinking") {
+        if (e.type === "question") {
+          patch({ question: e.question, toolRunning: false, progress: null });
+        } else if (e.type === "input") {
+          patch((m) => ({ question: null, inputs: [...(m.inputs || []), e.input] }));
+        } else if (e.type === "agents") {
+          patch({ agents: e.agents });
+        } else if (e.type === "thinking") {
           patch((m) => ({
             thinking: (m.thinking || "") + e.delta,
+            phase: "thinking", toolRunning: false, progress: null,
           }));
         } else if (e.type === "token") {
           patch((m) => ({
             content: (m.content || "") + e.delta,
+            phase: "writing", progress: null,
             toolRunning: false, // 開始輸出答案代表工具階段結束
           }));
         } else if (e.type === "tool_call") {
@@ -818,19 +966,11 @@ export const useChat = create(
               { url: e.url, params: e.params, info: e.info || "", at: (m.content || "").length },
             ],
           }));
-        } else if (e.type === "warm") {
-          // 查表型模型（Qwen4）送出前把查表讀進記憶體的進度；讀完就拿掉
-          patch({
-            warm:
-              e.state === "reading"
-                ? { value: e.value || 0, done: e.done || 0, total: e.total || 0, rate: e.rate || 0 }
-                : null,
-          });
         } else if (e.type === "skills") {
           // 觸發時才載入：這則回覆用了哪些技能（存在訊息上，下一輪送回去沿用）
           patch({ skills: e.skills || [], skillNames: e.names || [] });
         } else if (e.type === "usage") {
-          set({
+          get()._local(convId, {
             usage: {
               prompt_tokens: e.prompt_tokens,
               num_ctx: e.num_ctx || get().settings.numCtx,
@@ -845,13 +985,13 @@ export const useChat = create(
       },
 
       // 看著一則後端回覆直到結束。open(onEvent, onDone, onError) 開始連線、回 AbortController
-      _followRun(convId, msgId, open) {
-        const run = { convId, msgId };
-        const mine = () => get()._run === run;
+      _followRun(convId, msgId, open, request) {
+        const run = { convId, msgId, kind: "chat", request };
+        const mine = () => sessionFor(get(), convId).run === run;
         let done = null;
         let usage = null; // 這次回覆的 context 用量（自動壓縮只看它）
         const numCtx = (u) => ({ prompt_tokens: u.prompt_tokens, num_ctx: u.num_ctx || get().settings.numCtx });
-        set({ streaming: true, _run: run });
+        get()._local(convId, { run });
         const abort = open(
           (e) => {
             if (!mine()) return;
@@ -875,7 +1015,7 @@ export const useChat = create(
             if (mine()) get()._lostRun(convId, msgId, err);
           }
         );
-        set({ _abort: abort });
+        run.abort = abort;
       },
 
       // 中途接上：目前內容直接換上去（本機可能是舊的或還沒這則）
@@ -892,7 +1032,7 @@ export const useChat = create(
             };
           }),
         }));
-        if (e.usage) set({ usage: { ...e.usage, num_ctx: e.usage.num_ctx || get().settings.numCtx } });
+        if (e.usage) get()._local(convId, { usage: { ...e.usage, num_ctx: e.usage.num_ctx || get().settings.numCtx } });
       },
 
       // 回覆結束：後端已經存好了，這裡不用（也不能）再存一次，以免舊內容蓋掉後端的
@@ -902,15 +1042,28 @@ export const useChat = create(
           toolRunning: false,
           progress: null,
           content: stripEchoedNote(m.content),
+          question: null, cancelled: done.cancelled,
         }));
-        set({ streaming: false, _abort: null, _run: null });
         get()._advanceBase(convId, done.prev_updated_at, done.updated_at);
-        get()._maybeAutoCompact(convId, usage);
+        const msg = get().conversations.find((c) => c.id === convId)?.messages?.find((m) => m.id === msgId);
+        get()._complete(convId, done.cancelled || !!msg?.error, usage);
+      },
+
+      _complete(id, pause, usage) {
+        if (!get().conversations.some((c) => c.id === id)) return;
+        const request = sessionFor(get(), id).run?.request;
+        get()._local(id, { run: null, unread: get().currentId !== id });
+        if (sessionFor(get(), id).queue.length) {
+          if (!pause) get().runNext(id);
+        } else if (!pause && request && request.settings.engine === get().settings.engine) {
+          get()._maybeAutoCompact(id, usage, request.model);
+        }
       },
 
       // 連線斷了但沒收到結束：回覆多半還在後端跑，接回去；後端連不上才顯示錯誤
       async _lostRun(convId, msgId, err) {
-        set({ streaming: false, _abort: null, _run: null });
+        const reconnecting = { kind: "reconnect", convId, msgId, request: sessionFor(get(), convId).run?.request };
+        get()._local(convId, { run: reconnecting });
         if (err?.status === 409) {
           // 別的分頁正在這個對話回覆：這則不會跑，下次同步就看得到那邊的回覆
           const patch = { status: "done", error: err.message, toolRunning: false };
@@ -918,36 +1071,42 @@ export const useChat = create(
           // 存好之後接上那邊的回覆（它可能不是最後一則了）
           get()
             ._syncConversation(convId, (c) => withMessagePatch(c, msgId, patch))
-            .then(() => get()._resumeRun(convId));
+            .then(() => get()._resumeRun(convId, { reconnecting }));
           return;
         }
         for (const wait of [300, 1500, 3000, 5000]) {
           await new Promise((r) => setTimeout(r, wait));
           try {
-            await get()._resumeRun(convId, { strict: true, reason: err?.status ? err.message : undefined });
+            if (sessionFor(get(), convId).run !== reconnecting) return;
+            await get()._resumeRun(convId, { reconnecting, strict: true, reason: err?.status ? err.message : undefined });
             return;
           } catch {
             /* 後端還連不上：等一下再試 */
           }
         }
         // 還是連不上：訊息留在回覆中，定期同步（refreshConversations）會再確認，連回來就接上或標成中斷
+        if (sessionFor(get(), convId).run !== reconnecting) return;
+        get()._local(convId, { run: null });
         get()._patchMessageIn(convId, msgId, { error: err?.message || "連線中斷", toolRunning: false, progress: null });
       },
 
       // 對話停在「回覆中」：還在跑就接上；已經沒在跑就以後端存的為準。
       // 順序不能換：先查 run 再讀對話，後端是存好才移除 run，讀到的才會是最後結果。
-      async _resumeRun(convId, { strict = false, reason } = {}) {
+      async _resumeRun(convId, { strict = false, reason, reconnecting } = {}) {
         // 停在回覆中的訊息：不一定是最後一則（回覆在跑的時候別處又送了問題，問題和回覆會接在它後面）
         const pendingIds = () =>
           (get().conversations.find((c) => c.id === convId)?.messages || [])
             .filter((m) => m.role === "assistant" && m.status === "streaming")
             .map((m) => m.id);
-        if (get().streaming || get()._resuming === convId || !pendingIds().length) return;
-        set({ _resuming: convId });
+        const current = sessionFor(get(), convId).run;
+        if (current && current !== reconnecting) return;
+        if (!pendingIds().length && !reconnecting) return;
+        const checking = reconnecting || { kind: "reconnect", convId };
+        get()._local(convId, { run: checking });
         try {
           const run = await getChatRun(convId);
           const full = await getConversation(convId);
-          if (get().streaming) return;
+          if (sessionFor(get(), convId).run !== checking) return;
           get()._updateConversation(convId, { ...full, messages: full.messages || [] });
           // 還在跑的那則接上；其他停在回覆中的都沒在跑：後端中途重啟了（或一開始就沒跑起來）。已存的部分留著
           const stale = pendingIds().filter((id) => !(run.running && id === run.message_id));
@@ -956,6 +1115,7 @@ export const useChat = create(
               status: "done",
               toolRunning: false,
               progress: null,
+              question: null,
               ...(reason ? { error: reason } : { interrupted: true }),
             };
             for (const id of stale) get()._patchMessageIn(convId, id, patch);
@@ -969,67 +1129,107 @@ export const useChat = create(
             });
           }
           if (run.running) {
-            get()._followRun(convId, run.message_id, (...cb) => followChatRun(convId, ...cb));
+            get()._followRun(convId, run.message_id, (...cb) => followChatRun(convId, ...cb), checking.request);
+          } else {
+            const last = full.messages?.at(-1);
+            get()._complete(convId, stale.length || last?.cancelled || last?.error, last?.usage);
           }
         } catch (e) {
           if (strict) throw e; // 其他時候後端連不上就算了，下次同步再確認
         } finally {
-          set({ _resuming: null });
+          if (!strict && sessionFor(get(), convId).run === checking) get()._local(convId, { run: null });
         }
       },
 
       // ---- 送出訊息（核心）----
-      async sendMessage(text) {
+      queueMessage(text) {
+        const id = get().currentId;
+        get()._local(id, (s) => ({
+          queue: [...s.queue, { id: uid(), text, attachments: s.attachments, request: captureRequest(get()) }],
+          attachments: [], text: "",
+        }));
+      },
+
+      editQueue(index, change) {
+        get()._local(get().currentId, (s) => {
+          const queue = [...s.queue];
+          const [item] = queue.splice(index, 1);
+          if (!item) return {};
+          if (typeof change === "number") queue.splice(change, 0, item);
+          else if (change?.trim()) queue.splice(index, 0, { ...item, text: change.trim() });
+          return { queue };
+        });
+      },
+
+      runNext(id) {
+        const { queue, run } = sessionFor(get(), id);
+        if (!queue.length || run || get().compacting === id) return;
+        get()._local(id, { queue: queue.slice(1) });
+        get().sendMessage(queue[0].text, id, queue[0]);
+      },
+
+      async submitInput(text, questionId) {
+        const id = get().currentId;
+        const { run, sending } = sessionFor(get(), id);
+        if (!text.trim() || sending || run?.kind !== "chat") return;
+        get()._local(id, { sending: true, inputError: null });
+        try {
+          await sendRunInput(id, run.msgId, text.trim(), questionId);
+          if (sessionFor(get(), id).text.trim() === text.trim()) get()._local(id, { text: "" });
+        } catch (e) {
+          get()._local(id, { inputError: e.message });
+        } finally {
+          get()._local(id, { sending: false });
+        }
+      },
+
+      async sendMessage(text, convId = get().currentId, queued = null) {
         const trimmed = text.trim();
-        if (!trimmed || get().streaming) return;
+        if (!trimmed || !convId || sessionFor(get(), convId).run || get().compacting === convId) return;
+        const attachments = queued?.attachments || sessionFor(get(), convId).attachments;
+        const target = get().conversations.find((c) => c.id === convId);
+        if (!target) return;
+        const request = queued?.request || captureRequest(get(), target);
+        const starting = { kind: "starting", convId };
+        const direct = /^\/(image|workflow)\s/.test(trimmed) || trimmed === "/workflow";
+        get()._local(convId, {
+          run: starting, inputError: null, syncNotice: null,
+          ...(!queued && !direct && { attachments: [] }),
+        });
+        const mine = () => sessionFor(get(), convId).run === starting;
+        const restore = () => get()._local(convId, (s) => ({
+          run: null,
+          ...(queued || s.text ? {
+            queue: [queued || { id: uid(), text, attachments }, ...s.queue],
+          } : { text, attachments: [...attachments, ...s.attachments] }),
+        }));
+        await get()._ensureLoaded(convId);
+        const convo = get().conversations.find((c) => c.id === convId);
+        if (!convo || !mine()) return;
+        if (!Array.isArray(target.messages) && !queued) request.settings = mergePreferences(request.settings, convo.preferences);
+        const { settings, model, canTools, supported } = request;
 
-        if (Date.now() - get()._lastRefresh > 5000) {
-          await get().refreshConversations();
-        }
-        let convo = get().currentConversation();
-        if (!convo) {
-          get().createConversation();
-          convo = get().currentConversation();
-        }
-        // 確保訊息已從後端載入後再附加（避免 messages 為 undefined）
-        await get()._ensureLoaded(convo.id);
-        convo = get().currentConversation();
-        const convId = convo.id;
-
-        const { settings } = get();
-        const model = activeChatModel(get(), convo);
-
-        // /image 手動後備
         if (trimmed.startsWith("/image ")) {
-          await get()._handleSlashImage(trimmed.slice(7).trim());
+          await get()._handleSlashImage(trimmed.slice(7).trim(), settings.imageSettings, convId);
           return;
         }
-        // /workflow 專案:圖 輸入 → 執行 LangGraph 工作流
         if (trimmed === "/workflow" || /^\/workflow\s/.test(trimmed)) {
-          await get()._handleSlashWorkflow(trimmed.slice(9).trim());
+          await get()._handleSlashWorkflow(trimmed.slice(9).trim(), convId, settings, model);
           return;
         }
-
         if (!model) {
-          set({ composerDraft: trimmed });
+          restore();
+          return;
+        }
+        const busy = await getChatRun(convId).then((r) => r.running, () => false);
+        if (!mine()) return;
+        if (busy) {
+          restore();
+          get()._local(convId, { syncNotice: { kind: "busy", title: convo.title } });
+          get()._resumeRun(convId, { reconnecting: starting });
           return;
         }
 
-        // 這則對話在後端還有回覆在跑（別的分頁 / 裝置送的）：後端不會再開一個（409），所以不送出——
-        // 文字放回輸入框、輸入框上方提示，並接上那個回覆
-        if (await getChatRun(convId).then((r) => r.running, () => false)) {
-          set({ composerDraft: trimmed, syncNotice: { kind: "busy", title: convo.title } });
-          try {
-            const full = await getConversation(convId);
-            get()._updateConversation(convId, { ...full, messages: full.messages || [] });
-          } catch {
-            /* 連不上：下次同步再接 */
-          }
-          get()._resumeRun(convId);
-          return;
-        }
-
-        const attachments = get().attachments;
         const userMsg = {
           id: uid(),
           role: "user",
@@ -1050,27 +1250,25 @@ export const useChat = create(
         _unsaved.add(userMsg.id).add(assistantMsg.id);
         set((st) => ({
           conversations: st.conversations.map((c) => (c.id === convId ? add(c) : c)),
-          streaming: true,
-          syncNotice: null,
         }));
-        get().clearAttachments();
 
         // 先把問題和空的回覆存好：回覆在後端跑，關掉網頁問題也不會不見，後端也才有地方寫。
         // 本機的版本舊了（別的分頁 / 裝置剛存過）就接在後端最新版後面，送給模型的歷史也用存好的這份
         const saveErr = await get()._syncConversation(convId, add);
         _unsaved.delete(userMsg.id);
         _unsaved.delete(assistantMsg.id);
+        if (!mine()) return;
         if (saveErr) {
           get()._patchMessageIn(convId, assistantMsg.id, { status: "done", error: saveErr.message });
-          if (saveErr.reason === "deleted") set({ composerDraft: trimmed }); // 對話已在別處刪除：問題放回輸入框
-          set({ streaming: false });
+          get()._complete(convId, true);
           return;
         }
 
         // 組送出的訊息（帶 role+content；有附件則帶 images 供 vision/img2img）
-        const sendable = (get().conversations.find((c) => c.id === convId)?.messages || [])
+        const sendable = contextMessages(get().conversations.find((c) => c.id === convId)?.messages)
           .filter((m) => m.role === "user" || m.role === "assistant")
-          .filter((m) => m.id !== assistantMsg.id);
+          .filter((m) => m.id !== assistantMsg.id)
+          .flatMap(expandInputs);
         // PNG info 只附在「最後一則」有圖的助理訊息（問參數幾乎都是問最近那張）。
         // 每則都附會讓歷史充滿 prompt 純文字範本 → 模型模仿著印文字而忘記呼叫工具。
         let lastGenIdx = -1;
@@ -1114,44 +1312,42 @@ export const useChat = create(
           .map((a) => stripPrefix(a.original || a.dataUrl))
           .filter((b64) => b64.length <= MAX_SRC);
 
-        const canTools = get().modelSupportsTools(model);
         const toolsEnabled = settings.toolsEnabled && canTools;
         const webEnabled = settings.webEnabled && canTools;
         // 切換到不支援原本等級的模型時，沿用設定頁顯示的後備值。
         let effort = normEffort(settings.effort)[effortKeyFor(settings.engine)];
-        const supported = get().models.find((m) => m.name === model)?.efforts;
         if (supported?.length && !supported.includes(effort)) {
           effort = supported.includes("medium") ? "medium" : supported[0];
         }
 
-        get()._followRun(convId, assistantMsg.id, (onEvent, onDone, onError) =>
-          streamChat(
-            {
-                model,
-                messages: apiMessages,
-                toolsEnabled,
-                webEnabled,
-                imageSettings: settings.imageSettings,
-                think: settings.think,
-                numCtx: settings.numCtx,
-                imageSources,
-                engine: settings.engine,
-                effort,
-                skill: skillParam(settings),
-              conversationId: convId,
-              messageId: assistantMsg.id,
-            },
-            onEvent,
-            onDone,
-            onError
-          )
+        const open = (onEvent, onDone, onError) => streamChat(
+          {
+            model,
+            messages: apiMessages,
+            toolsEnabled,
+            webEnabled,
+            imageSettings: settings.imageSettings,
+            think: settings.think,
+            numCtx: settings.numCtx,
+            imageSources,
+            engine: settings.engine,
+            effort,
+            skill: skillParam(settings),
+            agentConfig: settings.agentConfig,
+            conversationId: convId,
+            messageId: assistantMsg.id,
+          },
+          onEvent,
+          onDone,
+          onError
         );
+        get()._followRun(convId, assistantMsg.id, open, request);
       },
 
       // /workflow：執行 LangGraph 工作流。每一步寫進可收合的過程區塊，生成的圖照常顯示，
       // 最終輸出寫成回覆（messages 取最後一則 AI 訊息，其他欄位逐一列出）。
       // 只打 /workflow 列出可用的工作流。輸入像 JSON 物件就當 JSON，否則當一段文字。
-      async _handleSlashWorkflow(rest) {
+      async _handleSlashWorkflow(rest, convId, settings, model) {
         const m = /^(\S+)\s*([\s\S]*)$/.exec(rest || "");
         const target = m?.[1] || "";
         const raw = (m?.[2] || "").trim();
@@ -1167,21 +1363,21 @@ export const useChat = create(
           toolName: target ? `workflow ${target}` : "",
         };
         // 綁定開始時的對話：跑到一半切去別的對話，也是改、存原本那則
-        const convId = get().currentId;
+        const run = { kind: "workflow", convId, msgId: assistantMsg.id };
+        get()._local(convId, { run });
         const title = `/workflow ${target}`.slice(0, 30);
         _unsaved.add(userMsg.id).add(assistantMsg.id);
         set((st) => ({
           conversations: st.conversations.map((c) =>
             c.id === convId ? withMessages(c, [userMsg, assistantMsg], title) : c
           ),
-          streaming: true,
-          syncNotice: null,
         }));
         const patch = (p) => get()._patchMessageIn(convId, assistantMsg.id, p);
-        const finish = (p = {}) => {
+        const finish = async (p = {}) => {
           patch({ status: "done", toolRunning: false, progress: null, ...p });
-          set({ streaming: false, _abort: null });
-          get()._saveNewMessages(convId, [userMsg.id, assistantMsg.id], title);
+          await get()._saveNewMessages(convId, [userMsg.id, assistantMsg.id], title);
+          const last = get().conversations.find((c) => c.id === convId)?.messages.at(-1);
+          get()._complete(convId, run.abort?.signal.aborted || last?.error);
         };
 
         if (!target) {
@@ -1209,9 +1405,9 @@ export const useChat = create(
             return;
           }
         }
-        const { settings, models } = get();
+        const { models } = get();
         let effort = normEffort(settings.effort)[effortKeyFor(settings.engine)];
-        const supported = models.find((x) => x.name === settings.chatModel)?.efforts;
+        const supported = models.find((x) => x.name === model)?.efforts;
         if (supported?.length && !supported.includes(effort)) {
           effort = supported.includes("medium") ? "medium" : supported[0];
         }
@@ -1225,7 +1421,7 @@ export const useChat = create(
             target,
             input,
             engine: settings.engine,
-            model: settings.chatModel,
+            model,
             think: settings.think,
             effort,
             num_ctx: settings.numCtx,
@@ -1268,11 +1464,11 @@ export const useChat = create(
           () => finish(),
           (err) => finish({ error: err.message })
         );
-        set({ _abort: abort });
+        run.abort = abort;
       },
 
       // /image 手動路徑（settingsOverride：歷史「直接生成」時帶入該筆自己的參數）
-      async _handleSlashImage(prompt, settingsOverride = null) {
+      async _handleSlashImage(prompt, settingsOverride, convId) {
         if (!prompt) return;
         const userMsg = {
           id: uid(),
@@ -1288,20 +1484,19 @@ export const useChat = create(
           toolRunning: true,
         };
         // 綁定開始時的對話：生成中切去別的對話，也是改、存原本那則
-        const convId = get().currentId;
+        const run = { kind: "image", convId, msgId: assistantMsg.id, abort: new AbortController() };
+        get()._local(convId, { run });
         const title = prompt.slice(0, 30);
         _unsaved.add(userMsg.id).add(assistantMsg.id);
         set((st) => ({
           conversations: st.conversations.map((c) =>
             c.id === convId ? withMessages(c, [userMsg, assistantMsg], title) : c
           ),
-          streaming: true,
-          syncNotice: null,
         }));
         try {
           const result = await generateImage(
             prompt,
-            settingsOverride || get().settings.imageSettings
+            settingsOverride, run.abort.signal
           );
           get()._patchMessageIn(convId, assistantMsg.id, {
             toolRunning: false,
@@ -1314,11 +1509,13 @@ export const useChat = create(
           get()._patchMessageIn(convId, assistantMsg.id, {
             toolRunning: false,
             status: "done",
-            error: e.message,
+            error: e.name === "AbortError" ? null : e.message,
+            interrupted: e.name === "AbortError",
           });
         } finally {
-          set({ streaming: false });
           await get()._saveNewMessages(convId, [userMsg.id, assistantMsg.id], title);
+          const last = get().conversations.find((c) => c.id === convId)?.messages.at(-1);
+          get()._complete(convId, run.abort.signal.aborted || last?.error);
         }
       },
 
@@ -1333,17 +1530,17 @@ export const useChat = create(
       // ---- 提示詞歷史（sd-webui-prompt-history 整合）----
       // 把要塞進輸入框的草稿交給 Composer 取用（取用後 Composer 會清回 null）
       setComposerDraft(text) {
-        set({ composerDraft: text });
+        get()._local(get().currentId, { composerDraft: text });
       },
 
       // 把片段「附加」到輸入框（Composer 取用後會清回 null）；保留使用者已輸入的內容
       insertComposer(text) {
-        set({ composerInsert: text });
+        get()._local(get().currentId, { composerInsert: text });
       },
 
       // checkpoint 對不上目前 A1111 已載入的清單時就拿掉，避免生成報錯／下拉變空
       _historySettings(record, mergeCurrent) {
-        const base = mergeCurrent ? { ...get().settings.imageSettings } : {};
+        const base = mergeCurrent ? { ...conversationSettings(get()).imageSettings } : {};
         const s = { ...base, ...(record.settings || {}) };
         const sdModels = get().sdModels;
         if (
@@ -1375,84 +1572,75 @@ export const useChat = create(
       async generateCharacter(c) {
         const tag = typeof c === "string" ? c : c?.tag;
         const full = typeof c === "object" ? (c?.prompt || "").trim() : "";
-        if (get().streaming || !tag) return;
-        let convo = get().currentConversation();
-        if (!convo) {
-          get().createConversation();
-          convo = get().currentConversation();
-        }
-        await get()._ensureLoaded(convo.id);
+        if (!tag) return;
         const body = full || tag;
         const prompt = `${body}, masterpiece, best quality, amazing quality`;
-        await get()._handleSlashImage(prompt, get().settings.imageSettings);
+        await get()._directImage(prompt, conversationSettings(get()).imageSettings);
       },
 
       // LoRA 直接生成：用 <lora:name:1> + 觸發詞立刻生一張
       async generateLora(c) {
         const name = typeof c === "string" ? c : c?.name;
         const full = typeof c === "object" ? (c?.prompt || "").trim() : "";
-        if (get().streaming || !name) return;
-        let convo = get().currentConversation();
-        if (!convo) {
-          get().createConversation();
-          convo = get().currentConversation();
-        }
-        await get()._ensureLoaded(convo.id);
+        if (!name) return;
         const body = full || `<lora:${name}:1>`;
         const prompt = `${body}, masterpiece, best quality, amazing quality`;
-        await get()._handleSlashImage(prompt, get().settings.imageSettings);
+        await get()._directImage(prompt, conversationSettings(get()).imageSettings);
       },
 
       // 直接生成：用該筆自己的 prompt + 參數立刻重生一張（不改動目前的生成設定）
       async generateFromHistory(record) {
-        if (get().streaming || !record.prompt) return;
-        let convo = get().currentConversation();
-        if (!convo) {
-          get().createConversation();
-          convo = get().currentConversation();
-        }
-        await get()._ensureLoaded(convo.id);
-        await get()._handleSlashImage(
+        if (!record.prompt) return;
+        await get()._directImage(
           record.prompt,
           get()._historySettings(record, true)
         );
       },
 
+      async _directImage(prompt, settings) {
+        const id = get().currentId;
+        if (!id || sessionFor(get(), id).run || get().compacting === id) return;
+        const run = { kind: "starting", convId: id };
+        get()._local(id, { run });
+        await get()._ensureLoaded(id);
+        if (sessionFor(get(), id).run === run) await get()._handleSlashImage(prompt, settings, id);
+      },
+
       async stopStreaming() {
-        const run = get()._run;
-        if (run) {
+        const id = get().currentId;
+        const { run } = sessionFor(get(), id);
+        if (!run) return;
+        if (run.kind === "chat" || run.kind === "reconnect") {
           try {
-            await cancelChatRun(run.convId); // 後端停好會送 done，_finishRun 收尾
-            return;
-          } catch {
-            /* 後端連不上：至少不再接收 */
+            await cancelChatRun(id, run.msgId);
+          } catch (e) {
+            get()._local(id, { inputError: e.message });
           }
-        }
-        get()._abort?.abort();
-        set({ streaming: false, _abort: null, _run: null });
+        } else run.abort?.abort();
       },
 
       // 自動壓縮：設定開啟且剛結束的那次回覆用量達門檻（預設 80%）就壓縮「那則」對話
       //（回覆中切到別的對話也一樣，不會壓到目前開著的）；compact 本身會擋太短的對話
-      _maybeAutoCompact(convId, usage) {
+      _maybeAutoCompact(convId, usage, model) {
         const { settings } = get();
         if (!settings.autoCompact || !usage?.num_ctx || !usage.prompt_tokens) return;
         const at = Number(settings.autoCompactAt) || 0.8;
-        if (usage.prompt_tokens / usage.num_ctx >= at) get().compact(convId);
+        if (usage.prompt_tokens / usage.num_ctx >= at) get().compact(convId, model);
       },
 
       // 壓縮對話：把較舊訊息摘要成一則，保留最後一組往返，省 context。
       // 綁定開始時的那則對話（convId，預設目前對話）：摘要回來前切到別的對話，也只改原本那則。
       // 壓縮期間才加進來的訊息（這裡送出的、別處存的）接在摘要與保留的那組後面，不會被丟掉
-      async compact(convId) {
+      async compact(convId, requestModel) {
         const id = typeof convId === "string" ? convId : get().currentId;
         const convo = get().conversations.find((c) => c.id === id);
-        if (!convo || !Array.isArray(convo.messages) || get().streaming || get().compacting) return;
-        const turns = convo.messages.filter(
+        if (!convo || !Array.isArray(convo.messages) || sessionFor(get(), id).run || get().compacting) return;
+        const active = contextMessages(convo.messages);
+        const turns = active.flatMap(expandInputs).filter(
           (m) => m.role === "user" || m.role === "assistant"
         );
-        if (turns.length < 3) return; // 太短不必壓縮
-        const model = activeChatModel(get(), convo);
+        if (active.length < 3) return; // 太短不必壓縮
+        const model = requestModel || activeChatModel(get(), convo);
         if (!model) return;
         const payload = turns.map((m) => ({ role: m.role, content: m.content }));
 
@@ -1466,8 +1654,8 @@ export const useChat = create(
             ["ollama", "strata"].includes(get().settings.engine) ? !!get().settings.think : undefined
           );
           if (!summary) return;
-          const before = new Set(convo.messages.map((m) => m.id)); // 開始壓縮時已有的：換成摘要
-          const keep = new Set(convo.messages.slice(-2).map((m) => m.id)); // 保留最後一組往返
+          const before = new Set(active.map((m) => m.id)); // 開始壓縮時已有的：換成摘要
+          const keep = new Set(active.slice(-2).map((m) => m.id)); // 保留最後一組往返
           const summaryMsg = {
             id: uid(),
             role: "assistant",
@@ -1477,21 +1665,21 @@ export const useChat = create(
             notices: Array.isArray(notices) && notices.length ? notices : undefined,
             status: "done",
           };
-          const redo = (c) => ({
-            ...c,
-            messages: [
-              summaryMsg,
-              ...(c.messages || []).filter(
-                (m) => m.id !== summaryMsg.id && (keep.has(m.id) || !before.has(m.id))
-              ),
-            ],
-          });
+          const redo = (c) => {
+            const list = c.messages || [];
+            const first = list.findIndex((m) => before.has(m.id));
+            if (first < 0 || list.some((m) => m.id === summaryMsg.id)) return c;
+            return { ...c, messages: [
+              ...list.slice(0, first), summaryMsg,
+              ...list.slice(first).filter((m) => keep.has(m.id) || !before.has(m.id)),
+            ] };
+          };
           set((st) => ({
             conversations: st.conversations.map((c) =>
               c.id === id && Array.isArray(c.messages) ? redo(c) : c
             ),
           }));
-          if (get().currentId === id) set({ usage: null });
+          get()._local(id, { usage: null });
           get()._syncConversation(id, redo);
         } catch (e) {
           /* 摘要失敗：保持原樣 */
@@ -1507,6 +1695,8 @@ export const useChat = create(
       partialize: (st) => ({
         currentId: st.currentId,
         settings: st.settings,
+        blankId: st.currentConversation()?.messages?.length === 0 && !st.currentConversation()?.updated_at
+          ? st.currentId : null,
       }),
     }
   )

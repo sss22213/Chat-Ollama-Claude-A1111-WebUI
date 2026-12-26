@@ -33,7 +33,7 @@ export default function HistoryModal({ onClose, onApply, onGenerate }) {
   const t = useT();
   const applyHistory = useChat((s) => s.applyHistory);
   const generateFromHistory = useChat((s) => s.generateFromHistory);
-  const streaming = useChat((s) => s.streaming);
+  const streaming = useChat((s) => !!s.sessions[s.currentId]?.run);
 
   const applyFn = onApply || applyHistory;
   const genFn = onGenerate === undefined ? generateFromHistory : onGenerate;

@@ -127,7 +127,7 @@ PROMPT_HISTORY_DIR = os.getenv("PROMPT_HISTORY_DIR", "").strip()
 
 # ---- Ollama 的模型檔（查表型模型的預讀，見 ollama_warm.py）----
 # Ollama 的 models 目錄（底下有 blobs/），唯讀就好。有設、而且模型帶著留在檔案裡的大查表（Qwen4）時，
-# 聊天送出前會先把查表讀進記憶體。空字串＝功能關閉。docker 模式由 compose 固定掛到 /ollama-models。
+# 載入時背景預讀並鎖定，卸載時釋放。空字串＝功能關閉。docker 模式固定掛到 /ollama-models。
 OLLAMA_MODELS_DIR = os.getenv("OLLAMA_MODELS_DIR", "").strip()
 
 # ---- 技能（Agent Skills）外掛 ----

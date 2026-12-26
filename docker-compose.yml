@@ -9,6 +9,11 @@
 services:
   backend:
     build: ./backend
+    # 後端可鎖定的系統 RAM 上限，預設 15 GiB，不會預先配置。
+    ulimits:
+      memlock:
+        soft: ${OLLAMA_MEMLOCK_BYTES:-16106127360}
+        hard: ${OLLAMA_MEMLOCK_BYTES:-16106127360}
     environment:
       # 經由 host-gateway 連到主機上（ollama/A1111 容器發佈的）port
       OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
@@ -91,7 +96,7 @@ services:
       # 未設則掛空目錄、頂欄不顯示「歷史」按鈕。用「絕對路徑」。
       - ${PROMPT_HISTORY_DIR:-./backend/.history-empty}:/data/prompt-history:ro
       # Ollama 的模型檔，唯讀：Qwen4 這類模型有一張 13 GiB 的查表留在模型檔裡，模型放在傳統硬碟時，
-      # 聊天送出前先把它讀進記憶體（聊天畫面會顯示進度），不然每個 token 都在等硬碟。
+      # 模型載入後在背景用 mmap + mlock 鎖定一次，所有對話共用。卸載或切換時解除鎖定。
       # 在 .env 設 OLLAMA_MODELS_DIR=/mnt/ollama/models（Ollama 的 models 目錄，底下有 blobs/）啟用；
       # 未設則掛空目錄、功能關閉。要跟 Ollama 容器掛的是同一個主機目錄。用「絕對路徑」。
       - ${OLLAMA_MODELS_DIR:-./backend/.ollama-models-empty}:/ollama-models:ro
